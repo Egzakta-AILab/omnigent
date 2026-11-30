@@ -2894,7 +2894,12 @@ def create_app(
                 or CAP_STUDIO_SEAT not in conn.hello.capabilities
             ):
                 raise ValueError("Pooled dispatch requires a current host")
-            return assigned_profile(conversation_store.storage_location, harness, session_id)
+            return assigned_profile(
+                conversation_store.storage_location,
+                harness,
+                session_id,
+                conversation_store.get_session_owner(session_id, owner_only=True),
+            )
 
         host_registry.studio_profile_for_launch = studio_profile_for_launch
     if host_store is not None and sandbox_profiles is not None:

@@ -32,6 +32,32 @@ An administrator can switch an individual seat between subscription and fallback
 
 Fleet inventory returns the server-derived seat administration capability. Administrators see seven-day usage alongside each seat, counting reserved, admitted and uncertain attempts. Provider capacity comes from the selected bot-review launcher's organization ledger. Missing or invalid capacity returns null.
 
+## Assign pooled seats to users
+
+To start with both seats unassigned, mount a read-only file containing `{}` and set
+`OMNIGENT_STUDIO_SEAT_ASSIGNMENTS` on the server to its absolute path. This
+opts the installation into explicit grants. Leaving the variable unset retains
+the existing organization pool. An unreadable or invalid configured policy
+blocks pooled launches.
+
+Each top-level key is the numeric Omnigent workspace ID as a string. Within
+it, map each Omnigent session owner to an array of seat IDs. The server uses
+the stored session owner, including the service owner for bot sessions.
+For example, this policy gives one person two eligible workers and lets
+another person use the team worker:
+
+```json
+{"42":{"developer-a":["assigned-seat","team-worker"],"developer-b":["team-worker"]}}
+```
+
+Weights and cooldowns apply within the owner's eligible seats. Omitted users
+and workspaces receive no seats. To allow fallback under an explicit policy,
+grant a slot configured for fallback. Assignment changes affect new launches.
+They do not stop a running session. Use this mapping for team-provisioned
+credentials. For a named Claude subscription, the assignee signs in directly
+to Claude Code in their own private Coder workspace. Personal hosts use the
+personal workspace path independently of the pooled credential service.
+
 ## Free-agent round evidence
 
 The lease worker watches the bot-owned native session. It binds each result to the frozen task, round prompt, completed assistant turn and same-turn shell receipt. A failed local check can schedule a follow-up in the same session. The third failure stops the session and writes one Inbox escalation. Missing prerequisites or ambiguous evidence close the lease as unknown. An ambiguous message delivery is never replayed. Manually recorded rounds are available for standalone claims and carry separate provenance.

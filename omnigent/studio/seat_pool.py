@@ -14,6 +14,7 @@ from typing import TypeVar
 from uuid import uuid4
 
 import httpx
+from pydantic import TypeAdapter
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -88,8 +89,30 @@ class Reservation:
     routing_mode: str = "subscription"
 
 
+def assigned_slots(owner: str | None) -> frozenset[str] | None:
+    """Resolve an operator-mounted policy against the persisted session owner."""
+    policy = os.getenv("OMNIGENT_STUDIO_SEAT_ASSIGNMENTS")
+    if policy is None:
+        return None
+    path = Path(policy)
+    if not path.is_absolute():
+        raise ValueError("Studio seat assignments require an absolute path")
+    assignments = TypeAdapter(dict[str, dict[str, list[str]]]).validate_json(
+        path.read_bytes(), strict=True
+    )
+    workspace = assignments.get(str(current_workspace_id()), {})
+    return frozenset(workspace.get(owner, [])) if owner else frozenset()
+
+
 class SeatPool:
-    def __init__(self, uri: str, clock: Callable[[], float] = time) -> None:
+    def __init__(
+        self,
+        uri: str,
+        clock: Callable[[], float] = time,
+        *,
+        allowed_slots: frozenset[str] | None = None,
+    ) -> None:
+        self.allowed_slots = allowed_slots
         self.clock = clock
         self.write = make_named_managed_session_maker(
             get_or_create_engine(uri), query_name_prefix="studio.seats", immediate=True
@@ -113,7 +136,9 @@ class SeatPool:
             eligible = [
                 slot
                 for slot in slots
-                if slot.cooldown_until <= now and slot.slot_id not in excluded
+                if slot.cooldown_until <= now
+                and slot.slot_id not in excluded
+                and (self.allowed_slots is None or slot.slot_id in self.allowed_slots)
             ]
             counts = usage_counts(db, now)
             slot = min(
@@ -275,7 +300,7 @@ class SeatPool:
         try:
             return self.dispatch(harness, admit, group_id)
         except PoolExhausted:
-            if attempted_fallback:
+            if attempted_fallback or self.allowed_slots is not None:
                 raise
             return self._fallback(harness, session_id, client)
 
@@ -337,14 +362,16 @@ def admission_profile(
     return handle
 
 
-def assigned_profile(uri: str, harness: str, session_id: str) -> str:
+def assigned_profile(uri: str, harness: str, session_id: str, owner: str | None) -> str:
     socket = os.environ.get("OMNIGENT_STUDIO_SEAT_SOCKET")
     if not socket or not Path(socket).is_absolute():
         raise RuntimeError("Studio seat credential service is unavailable")
     with httpx.Client(
         transport=httpx.HTTPTransport(uds=socket), timeout=1.5, trust_env=False
     ) as client:
-        return SeatPool(uri).launch_profile(harness, session_id, client)
+        return SeatPool(uri, allowed_slots=assigned_slots(owner)).launch_profile(
+            harness, session_id, client
+        )
 
 
 def profile_environment(handle: str, harness: str | None) -> dict[str, str]:
