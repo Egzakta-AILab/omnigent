@@ -1,3 +1,4 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 
@@ -84,3 +85,44 @@ def test_seat_fallback_uses_operator_provider_and_preserves_reference(db_uri, mo
         assert tasks.inventory("operator", rpc.Page(), True)["seats"] == []
     tasks.clock = lambda: 2000000
     assert tasks.inventory("operator", rpc.Page(), True)["seats"][0]["usage_7d"] == 0
+
+
+def test_assigned_seats_only_balance_within_owner_grants(db_uri, monkeypatch, tmp_path):
+    import httpx
+
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.studio.seat_pool import assigned_slots
+
+    policy = tmp_path / "assignments.json"
+    org = current_workspace_id()
+    policy.write_text(json.dumps({str(org): {"alice": ["personal", "shared"], "bob": ["shared"]}}))
+    monkeypatch.setenv("OMNIGENT_STUDIO_SEAT_ASSIGNMENTS", str(policy))
+    tasks = StudioTaskStore(db_uri)
+    for slot in ("personal", "shared"):
+        tasks.admin_seat(
+            "admin",
+            rpc.Seat(
+                slot_id=slot, harness="codex-native", encrypted_profile_ref=slot, enabled=True
+            ),
+        )
+    alice = SeatPool(db_uri, allowed_slots=assigned_slots("alice"))
+    assert {alice.reserve("codex-native").slot_id for _ in range(2)} == {"personal", "shared"}
+    bob = SeatPool(db_uri, allowed_slots=assigned_slots("bob"))
+    with pytest.raises(PoolExhausted):
+        bob.dispatch("codex-native", lambda _: reject_quota())
+    assert assigned_slots(None) == assigned_slots("unknown") == frozenset()
+    with workspace_scope(org + 1):
+        assert assigned_slots("alice") == frozenset()
+    monkeypatch.setenv("OMNIGENT_STUDIO_LOCAL_FALLBACK", "1")
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _: pytest.fail("unauthorized fallback"))
+    ) as client:
+        with pytest.raises(PoolExhausted):
+            bob.launch_profile("codex-native", "session", client)
+    policy.write_text("null")
+    with pytest.raises(ValueError):
+        assigned_slots("alice")
+
+
+def reject_quota():
+    raise SeatQuota()
