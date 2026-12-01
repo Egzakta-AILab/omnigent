@@ -496,6 +496,14 @@ with Markdown instructions, preview it, and save it. Optional harness, model and
 reasoning defaults prefill the Review form and can be overridden for each run.
 Archive a profile to hide it from new reviews, or restore it from the editor.
 
+For one-click PR reviews, create a managed reviewer profile with ID
+`coding-bot` and select its native harness (for example, Claude Code).
+In the project's PR Review panel, **Request bot review** starts that reviewer
+on the project's selected host and checkout at the displayed base and head
+commits. A successful dispatch opens the reviewer session when the panel's
+caller supports navigation. Configure the worker and its provider login before
+dispatching a review.
+
 The editor saves managed profiles to `.omnigent-review-profiles.json` at the
 workspace root. Keep this file in the team-controlled workspace for Git review
 and use it on each execution host. Saving checks the version you opened.

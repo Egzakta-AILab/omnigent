@@ -189,7 +189,7 @@ it("prefills profile defaults and drops model overrides when the harness changes
   cache.clear();
 });
 
-it.each(["single", "run", "coordinated"] as const)(
+it.each(["single", "run", "coordinated", "bot"] as const)(
   "launches a project %s from the selected workspace",
   async (mode) => {
     const prUrl = "https://github.com/example/repo/pull/1";
@@ -198,6 +198,12 @@ it.each(["single", "run", "coordinated"] as const)(
     const capturePath = "/v1/projects/project/studio/reviews";
     const profile = { id: "backend", label: "Backend", digest: "b".repeat(64) };
     const security = { id: "security", label: "Security", digest: "c".repeat(64) };
+    const bot = {
+      id: "coding-bot",
+      label: "Coding bot",
+      digest: "e".repeat(64),
+      defaults: { harness: "claude-native" },
+    };
     const orchestrator = {
       id: "orchestrator",
       label: "Orchestrator",
@@ -256,6 +262,11 @@ it.each(["single", "run", "coordinated"] as const)(
     };
     const digest = "a".repeat(64);
     function visibleRun() {
+      if (mode === "bot")
+        return {
+          ...run,
+          reviewers: [{ ...launched, profile: { harness: "claude-native", role: bot } }],
+        };
       if (mode === "single") return { ...run, reviewers: [launched] };
       if (mode !== "coordinated") return run;
       return {
@@ -376,7 +387,9 @@ it.each(["single", "run", "coordinated"] as const)(
       if (path === "/v1/projects/project/studio/review-profiles") {
         expect(url.searchParams.get("host_id")).toBe("selected-host");
         expect(url.searchParams.get("workspace")).toBe("/selected workspace");
-        return Response.json({ profiles: [orchestrator, profile, security] });
+        return Response.json({
+          profiles: mode === "bot" ? [bot] : [orchestrator, profile, security],
+        });
       }
       if (path.endsWith("/codex-native/model-options")) return Response.json({ models: [] });
       if (path === "/v1/skills") return Response.json({ skills: [] });
@@ -411,6 +424,29 @@ it.each(["single", "run", "coordinated"] as const)(
     const user = userEvent.setup();
     const defaultMode = screen.getByRole("button", { name: "Orchestrator" });
     expect(defaultMode).toHaveAttribute("aria-pressed", "true");
+    if (mode === "bot") {
+      await user.click(await screen.findByRole("button", { name: "Request bot review" }));
+      await waitFor(() => expect(onReviewStarted).toHaveBeenCalledWith(visibleRun().reviewers[0]));
+      expect(posts.map((entry) => entry.path)).toEqual([runsPath, `${runPath}/start`]);
+      expect(posts[0].body).toEqual({
+        reviewers: [
+          {
+            profile_id: "coding-bot",
+            profile_digest: "e".repeat(64),
+            agent_id: "claude",
+            harness: "claude-native",
+            repository: "nested/repo",
+            host_id: "selected-host",
+            workspace: "/selected workspace",
+            pr_url: prUrl,
+            expected_head_sha: headSha,
+            expected_base_sha: baseSha,
+          },
+        ],
+      });
+      return;
+    }
+    expect(screen.queryByRole("button", { name: "Request bot review" })).toBeNull();
     if (mode === "coordinated") {
       expect(screen.queryByRole("combobox", { name: "Reviewer profile" })).toBeNull();
       await waitFor(() =>

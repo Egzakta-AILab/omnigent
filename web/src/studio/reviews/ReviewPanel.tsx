@@ -445,8 +445,11 @@ function ReviewForm({
     };
   }
 
+  const botProfile = reviewerProfiles.find((profile) => profile.id === "coding-bot");
+  const bot = botProfile?.defaults?.harness ? profileMember(botProfile) : null;
   const coordinator = coordinatorProfile ? profileMember(coordinatorProfile) : null;
   const candidates = reviewerProfiles.flatMap((profile) => {
+    if (profile === botProfile) return [];
     const member = profileMember(profile);
     return member ? [member] : [];
   });
@@ -706,6 +709,23 @@ function ReviewForm({
               </Button>
             )}
           </div>
+          {projectOrigin && !singleReviewerOnly && botProfile && (
+            <div>
+              <Button
+                size="sm"
+                disabled={!bot || !history.authorized || !reviewable || runAction.isPending}
+                onClick={() => bot && requestRun({ reviewers: [bot] }, true)}
+              >
+                Request bot review
+              </Button>
+              {!bot && (
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Configure the coding-bot profile with a native reviewer available on this
+                  workspace.
+                </p>
+              )}
+            </div>
+          )}
           {projectOrigin && !singleReviewerOnly && (
             <div
               role="group"
