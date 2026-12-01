@@ -91,6 +91,30 @@ def test_workspace_role_guides_private_review_of_captured_diff(captured):
         review_prompt(review, "diff --git a/main.py b/main.py", "Return structured findings.")
 
 
+@pytest.mark.parametrize("planning", [False, True])
+def test_project_review_assigns_product_scenario_and_evidence(captured, planning):
+    _, review = captured
+    target = review.target.model_copy(
+        update={
+            "source_project_id": uuid.uuid4().hex,
+            "repository_path": ".",
+            "source_session_id": None,
+        }
+    )
+    review = review.model_copy(
+        update={"target": target, "run_role": "coordinator" if planning else "required"}
+    )
+    prompt = review_prompt(review, "", "Return the structured result.")
+    assert "linked Linear issue" in prompt
+    assert target.head_sha in prompt
+    if planning:
+        assert "Review changed tests as part of the diff" in prompt
+        assert "assign the user journey" in prompt
+    else:
+        assert "capture a screenshot of the failing step" in prompt
+        assert "only if actually collected" in prompt
+
+
 @pytest.mark.parametrize("lose_ack", [False, True])
 async def test_parallel_start_and_replay_never_repeat_native_dispatch(captured, lose_ack):
     store, review = captured
