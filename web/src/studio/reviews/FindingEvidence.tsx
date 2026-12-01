@@ -8,6 +8,8 @@ import {
   type FindingArtifact,
 } from "./api";
 
+import { screenshotComparisons } from "./screenshotComparisons";
+
 const FILE_EXTENSIONS = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -125,6 +127,7 @@ export function FindingEvidence({
   });
   const fileInput = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File>();
+  const [comparison, setComparison] = useState<string>();
   const [opened, setOpened] = useState<string>();
   const upload = useMutation({
     mutationFn: (selected: File) => attachFindingEvidence(runId, findingKey, patchDigest, selected),
@@ -174,6 +177,42 @@ export function FindingEvidence({
       {evidence.data?.length === 0 && (
         <p className="text-xs text-muted-foreground">No evidence files attached.</p>
       )}
+      {screenshotComparisons(evidence.data ?? []).map(({ name, receipt, base, head }) => (
+        <div key={receipt + name} className="rounded-md border p-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-expanded={comparison === receipt + name}
+            onClick={() =>
+              setComparison(comparison === receipt + name ? undefined : receipt + name)
+            }
+          >
+            Compare screenshots · {name}
+          </Button>
+          {comparison === receipt + name && (
+            <div className="mt-2 grid gap-3 sm:grid-cols-2">
+              {(
+                [
+                  ["Base", base, base.source.base_sha],
+                  ["PR head", head, head.source.head_sha],
+                ] as const
+              ).map(([side, entry, sha]) => (
+                <figure key={side} className="min-w-0">
+                  <figcaption>
+                    {side} · <code title={sha}>{sha.slice(0, 8)}</code>
+                  </figcaption>
+                  <EvidencePreview
+                    entry={entry}
+                    runId={runId}
+                    findingKey={findingKey}
+                    viewerId={viewerId}
+                  />
+                </figure>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
       {evidence.data?.map((entry) => {
         const label = entry.measurements
           ? "Measurements"
@@ -184,7 +223,7 @@ export function FindingEvidence({
           <article key={entry.digest} className="space-y-2 rounded-md border p-2">
             <p className="font-medium">{label}</p>
             <p className="break-all text-xs text-muted-foreground">
-              Uploaded · head{" "}
+              {entry.checks?.length ? "Captured by sandbox check" : "Uploaded"} · review head{" "}
               <code title={entry.source.head_sha}>{entry.source.head_sha.slice(0, 8)}</code>
               {" · "}
               <code title={entry.digest}>SHA-256 {entry.digest.slice(0, 12)}</code>

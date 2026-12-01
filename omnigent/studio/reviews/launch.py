@@ -62,10 +62,18 @@ def _investigation_task(*, planning: bool) -> str:
         "dispatch to the operator."
     )
     checks = (
+        "Review changed tests as part of the diff. Plan product QA around the linked Linear "
+        "acceptance criteria: assign the user journey, expected behavior and evidence to "
+        "the appropriate specialist. Request model evaluations when behavior warrants them. "
         "Leave test execution to the specialists and Studio check workflow. "
         if planning
         else "Run focused checks only in an existing isolated environment at the captured "
-        "revision and within the session's permissions. Otherwise propose the checks. "
+        "revision and within the session's permissions. Exercise the product behavior in the "
+        "assigned criterion with seeded data. Record the steps, expected and observed result, "
+        "and the revision. For a visible failure, capture a screenshot of the failing step "
+        "through an available evidence channel. Refer to a capture only if actually collected. "
+        "If the environment or capture is unavailable, report that gap. Propose "
+        "the checks that remain unexecuted. "
     )
     return (
         f"{task} Use your normal CLI and configured read tools. Read the applicable workspace "

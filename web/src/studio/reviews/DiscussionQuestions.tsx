@@ -218,6 +218,7 @@ function AskForm({
   attempt,
   refresh,
   suggestedProof,
+  screenshot = false,
 }: {
   discussion: ReviewDiscussion;
   anchor: DiscussionAnchor;
@@ -228,6 +229,7 @@ function AskForm({
   attempt: RefObject<QuestionAttempt | undefined>;
   refresh: () => Promise<void>;
   suggestedProof?: ReviewProofTarget;
+  screenshot?: boolean;
 }) {
   const [selection, setSelection] = useState("");
   const [proofSelection, setProofSelection] = useState<{
@@ -253,11 +255,13 @@ function AskForm({
   const [body, setBody] = useState(
     () =>
       drafts.current.get(draftKey) ??
-      (action === "propose_check"
-        ? "Propose a sandbox check that can reproduce this finding."
-        : action === "propose_fix"
-          ? "Propose a focused patch for this finding."
-          : ""),
+      (screenshot
+        ? "Reproduce this finding as a product user on the base and PR head. Propose a check that captures the same screenshot at the relevant step on both revisions. Describe expected and observed behavior separately and identify any missing prerequisites."
+        : action === "propose_check"
+          ? "Propose a sandbox check that can reproduce this finding."
+          : action === "propose_fix"
+            ? "Propose a focused patch for this finding."
+            : ""),
   );
   const [reviewWorkspace, setReviewWorkspace] = useState(!!discussion.can_use_review_workspace);
   const [hostId, setHostId] = useState("");
@@ -560,7 +564,7 @@ export function DiscussionQuestions({
 }) {
   const [composer, setComposer] = useState<{
     suggestion: ReviewProofTarget | undefined;
-    action: QuestionAction | null;
+    action: QuestionAction | "screenshot" | null;
   }>();
   const open =
     composer && composer.suggestion === suggestedProof
@@ -568,7 +572,7 @@ export function DiscussionQuestions({
       : suggestedProof
         ? "question"
         : null;
-  const setOpen = (action: QuestionAction | null) =>
+  const setOpen = (action: QuestionAction | "screenshot" | null) =>
     setComposer({ suggestion: suggestedProof, action });
   const privateSessions = new Map(
     questions
@@ -613,6 +617,11 @@ export function DiscussionQuestions({
                   >
                     Draft sandbox check
                   </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => setOpen(open === "screenshot" ? null : "screenshot")}
+                  >
+                    Request screenshot evidence
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
@@ -622,13 +631,16 @@ export function DiscussionQuestions({
               key={open}
               draftKey={JSON.stringify([draftKey, open])}
               drafts={drafts}
-              action={open}
+              screenshot={open === "screenshot"}
+              action={open === "screenshot" ? "propose_check" : open}
               discussion={discussion}
               anchor={anchor}
               viewerId={viewerId}
               attempt={attempt}
               refresh={refresh}
-              suggestedProof={open === "propose_check" ? undefined : suggestedProof}
+              suggestedProof={
+                open === "propose_check" || open === "screenshot" ? undefined : suggestedProof
+              }
             />
           )}
         </>
