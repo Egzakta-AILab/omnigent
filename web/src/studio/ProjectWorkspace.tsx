@@ -456,19 +456,22 @@ export function ProjectPullRequestDetails({
   );
 }
 
-function WorkspacePullRequests({
+export function WorkspacePullRequests({
   projectId,
   target,
   onAddPullRequest,
   onReviewStarted,
+  initialView,
 }: {
   projectId: string;
   target: Target;
-  onAddPullRequest: (context: ProjectPullRequestContext) => void;
+  initialView?: "review" | "patch";
+  onAddPullRequest?: (context: ProjectPullRequestContext) => void;
   onReviewStarted: (sessionId: string) => void;
 }) {
   const viewer = useViewerId();
   const [repositoryChoice, setRepositoryChoice] = useState("");
+  const [filter, setFilter] = useState("");
   const [url, setUrl] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -500,6 +503,11 @@ function WorkspacePullRequests({
     refetchOnWindowFocus: false,
   });
   const validUrl = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*\/?$/i.test(url.trim());
+  const needle = filter.trim().toLowerCase();
+  const openRequests = pullRequests.data?.pull_requests ?? [];
+  const matches = openRequests.filter((pr) =>
+    (pr.title + " #" + pr.number).toLowerCase().includes(needle),
+  );
   if (selected && repository) {
     return (
       <ProjectPullRequestDetails
@@ -508,6 +516,7 @@ function WorkspacePullRequests({
         target={target}
         repository={repository}
         url={selected}
+        initialView={initialView}
         onBack={() => setSelected(null)}
         onAddPullRequest={onAddPullRequest}
         onReviewStarted={onReviewStarted}
@@ -523,7 +532,11 @@ function WorkspacePullRequests({
             className="h-8 w-full rounded-md border bg-background px-2 text-sm"
             value={repository}
             disabled={!repositories.length}
-            onChange={(event) => setRepositoryChoice(event.target.value)}
+            onChange={(event) => {
+              setRepositoryChoice(event.target.value);
+              setFilter("");
+              setUrl("");
+            }}
           >
             <option value="">{catalog.isPending ? "Loading…" : "Choose a repository"}</option>
             {repositories.map((repo) => (
@@ -599,8 +612,22 @@ function WorkspacePullRequests({
           {pullRequests.isSuccess && !pullRequests.data.pull_requests.length && (
             <WorkspaceMessage>No open pull requests.</WorkspaceMessage>
           )}
+          {openRequests.length > 0 && (
+            <label className="grid gap-1 text-xs">
+              Find a pull request
+              <Input
+                type="search"
+                value={filter}
+                placeholder="Title or PR number"
+                onChange={(event) => setFilter(event.target.value)}
+              />
+            </label>
+          )}
+          {openRequests.length > 0 && !matches.length && (
+            <WorkspaceMessage>No pull requests match this search.</WorkspaceMessage>
+          )}
           <ul className="divide-y">
-            {(pullRequests.data?.pull_requests ?? []).map((pr) => (
+            {matches.map((pr) => (
               <li key={pr.number}>
                 <button
                   type="button"

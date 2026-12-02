@@ -42,6 +42,7 @@ export function ExtensionViewHost({
   methods = NO_HOST_METHODS,
   events = NO_HOST_EVENTS,
   embedded = false,
+  inset = !embedded,
 }: {
   extension: ExtensionCatalogItem;
   page: ExtensionPage;
@@ -49,6 +50,7 @@ export function ExtensionViewHost({
   methods?: Readonly<Record<string, HostMethod>>;
   events?: Readonly<Record<string, unknown>>;
   embedded?: boolean;
+  inset?: boolean;
 }) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const portRef = useRef<MessagePort | null>(null);
@@ -300,7 +302,7 @@ export function ExtensionViewHost({
 
   return (
     <div
-      className={`extension-view-host relative flex h-full min-h-0 w-full flex-col overflow-hidden ${embedded ? "" : "pt-14 md:pt-12"}`}
+      className={`extension-view-host relative flex h-full min-h-0 w-full flex-col overflow-hidden ${inset ? "pt-14 md:pt-12" : ""}`}
     >
       {frameDocument && (
         <iframe
@@ -316,7 +318,7 @@ export function ExtensionViewHost({
       )}
       {status !== "ready" && (
         <div
-          className={`extension-view-status absolute inset-x-0 bottom-0 flex items-center justify-center bg-background ${embedded ? "top-0" : "top-14 md:top-12"}`}
+          className={`extension-view-status absolute inset-x-0 bottom-0 flex items-center justify-center bg-background ${inset ? "top-14 md:top-12" : "top-0"}`}
         >
           <Spinner className="size-5 text-muted-foreground" aria-label="Loading extension" />
         </div>
