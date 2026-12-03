@@ -802,6 +802,7 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int | float] | None = None
+    studio_review: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1422,6 +1423,7 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        studio_review=isinstance(labels, dict) and labels.get("omnigent.studio.review") == "true",
     )
 
 
@@ -2669,7 +2671,7 @@ def _build_pi_native_args(
     )
     if not context_files:
         args.append("--no-context-files")
-    if approve:
+    if approve and not any(arg in ("--no-approve", "-na") for arg in user_args):
         # Pre-accept the project-folder trust dialog. Pi 0.79+ shows a
         # blocking TUI prompt on first launch in a directory with .pi/
         # resources. In a web-UI-driven session there is nobody at the
@@ -2873,6 +2875,9 @@ async def _auto_create_pi_terminal(
         write_agent_instructions,
         write_extension_files,
     )
+    from omnigent.harnesses.pi_native.bridge import (
+        config_path as pi_config_path,
+    )
     from omnigent.harnesses.pi_native.bridge import extension_path as pi_extension_path
     from omnigent.harnesses.pi_native.credentials import (
         PI_CODING_AGENT_DIR_ENV_VAR,
@@ -2945,15 +2950,6 @@ async def _auto_create_pi_terminal(
             session_id,
             exc_info=True,
         )
-    _extension, config = write_extension_files(
-        bridge_dir,
-        session_id=session_id,
-        server_url=launch_config.server_url,
-        conversation_url=conversation_url(launch_config.server_url, session_id),
-        auth_headers=auth_headers,
-        tools=pi_tools,
-        usage_baseline=launch_config.native_usage_baseline,
-    )
     pi_command = resolve_pi_executable()
     # One ``pi --version`` probe feeds both the floor gate and the --approve
     # feature check below. An unknown version fails open, as before.
@@ -2990,9 +2986,10 @@ async def _auto_create_pi_terminal(
     )
     instructions_path = write_agent_instructions(bridge_dir, startup_instructions)
     provider_args: list[str] = []
+    review_model = None
     pi_env_unset = pi_native_env_unset(os.environ)
     pi_env = {
-        PI_NATIVE_CONFIG_ENV_VAR: str(config),
+        PI_NATIVE_CONFIG_ENV_VAR: str(pi_config_path(bridge_dir)),
         "OMNIGENT_PI_NATIVE_BRIDGE_DIR": str(bridge_dir),
     }
     # Route the runner-owned Pi process through the provider configured by
@@ -3032,6 +3029,12 @@ async def _auto_create_pi_terminal(
         else:
             provider = await asyncio.to_thread(resolve_pi_native_provider, model=spec_model)
         if provider is not None:
+            if launch_config.studio_review and (
+                provider.unroutable_model_warning()
+                or provider.credential_warning
+                or provider.model_notice
+            ):
+                raise ValueError("The configured Pi reviewer provider or model is unavailable.")
             launch = pi_native_provider_launch(
                 bridge_dir / "pi-agent",
                 provider,
@@ -3045,6 +3048,19 @@ async def _auto_create_pi_terminal(
             )
             pi_env.update(launch.env)
             provider_args.extend(launch.args)
+            if launch_config.studio_review:
+                provider_name = launch.args[launch.args.index("--provider") + 1]
+                model_name = launch.args[launch.args.index("--model") + 1]
+                review_model = model_name if "/" in model_name else f"{provider_name}/{model_name}"
+                if (
+                    spec_model
+                    and not provider.inference_bound
+                    and "/" in spec_model
+                    and review_model != spec_model
+                ):
+                    raise ValueError(
+                        "Pi redirected the configured reviewer model to another provider."
+                    )
             # An unroutable model leaves Pi unable to select it, which looks
             # like a silent hang; prefer that notice over the credential one
             # since it names the model the user actually picked.
@@ -3060,8 +3076,12 @@ async def _auto_create_pi_terminal(
             # cannot be expressed for Pi's own resolver (slash-bearing model
             # id) is refused rather than mis-routed, so Pi keeps its default.
             own_login_model = pi_own_login_model_arg(spec_model)
+            if launch_config.studio_review and own_login_model != spec_model:
+                raise ValueError("The configured Pi reviewer model requires its managed provider.")
             if own_login_model is not None:
                 provider_args.extend(["--model", own_login_model])
+                if launch_config.studio_review:
+                    review_model = own_login_model
     agent_dir = Path(pi_env.get(PI_CODING_AGENT_DIR_ENV_VAR) or global_pi_agent_dir()).expanduser()
     if not agent_dir.is_absolute():
         agent_dir = launch_config.workspace / agent_dir
@@ -3078,6 +3098,17 @@ async def _auto_create_pi_terminal(
         agent_dir=agent_dir,
     )
     pi_args.extend(provider_args)
+    write_extension_files(
+        bridge_dir,
+        session_id=session_id,
+        server_url=launch_config.server_url,
+        conversation_url=conversation_url(launch_config.server_url, session_id),
+        auth_headers=auth_headers,
+        tools=pi_tools,
+        usage_baseline=launch_config.native_usage_baseline,
+        studio_review=launch_config.studio_review,
+        review_model=review_model,
+    )
     from omnigent.harnesses.pi_native.auth_command import AUTH_DIR_ENV, refresh_model_auth
 
     model_auth_dir = Path(pi_env[AUTH_DIR_ENV]) if AUTH_DIR_ENV in pi_env else None

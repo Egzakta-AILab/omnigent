@@ -8,7 +8,7 @@ from collections.abc import Callable
 from time import time_ns
 from typing import Annotated, Literal, TypeVar
 
-from pydantic import Field, StringConstraints, ValidationError, field_validator
+from pydantic import Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from omnigent.entities.conversation import (
     ConversationItem,
@@ -21,7 +21,8 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.studio.reviews.evidence import Anchor, patch_digest
 from omnigent.studio.reviews.models import FrozenModel, ReviewPass, ReviewPlanProposal, Sha
 
-_REPORT_FENCE = "```studio-review-v1"
+_LEGACY_REPORT_FENCE = "```studio-review-v1"
+_REPORT_FENCE = "```studio-review-v2"
 _MAX_REPORT_BYTES = 48 * 1024
 _MAX_FINDINGS = 40
 _RECENT_MESSAGE_LIMIT = 24
@@ -34,6 +35,31 @@ _Envelope = TypeVar("_Envelope", bound=FrozenModel)
 ReportState = Literal["pending", "incomplete", "ready"]
 
 _Summary = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
+_TriageQuestion = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)
+]
+TRIAGE_INSTRUCTIONS = (
+    "Include a triage object with verdict, reason (up to 2000 characters), and question. "
+    "Use bot_may_approve only when the evidence supports approval without human judgment, "
+    "and set question to null. Use human_review_required for material findings, missing or "
+    "conflicting evidence, or decisions that require human judgment. Give one precise "
+    "question (up to 600 characters) naming the decision or evidence needed from a human. "
+    "Explain the evidence behind the verdict. The verdict is advisory."
+)
+
+
+class ReviewTriage(FrozenModel):
+    verdict: Literal["bot_may_approve", "human_review_required"]
+    reason: _Summary
+    question: _TriageQuestion | None
+
+    @model_validator(mode="after")
+    def validate_question(self) -> ReviewTriage:
+        if (self.verdict == "human_review_required") != (self.question is not None):
+            raise ValueError("A human question is required exactly when human review is required")
+        return self
 
 
 class ReviewFinding(FrozenModel):
@@ -59,12 +85,16 @@ class ReviewFinding(FrozenModel):
         return path
 
 
-class _ReportEnvelope(FrozenModel):
+class _LegacyReportEnvelope(FrozenModel):
     review_id: str
     base_sha: Sha
     head_sha: Sha
     summary: _Summary
     findings: list[ReviewFinding] = Field(max_length=_MAX_FINDINGS)
+
+
+class _ReportEnvelope(_LegacyReportEnvelope):
+    triage: ReviewTriage
 
 
 class ReviewReport(FrozenModel):
@@ -76,24 +106,56 @@ class ReviewReport(FrozenModel):
     message_id: str | None = None
     citation_validation: Literal["not_checked", "checked", "unavailable"] = "not_checked"
     unverified_findings: list[ReviewFinding] = Field(default_factory=list)
+    triage: ReviewTriage | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+def _check_report_triage(report: ReviewReport) -> ReviewReport:
+    if report.triage is None or report.triage.verdict != "bot_may_approve":
+        return report
+    if report.citation_validation == "unavailable":
+        reason = "Studio could not verify the captured diff."
+        question = "Can you verify the captured revision and its cited changes?"
+    elif report.unverified_findings:
+        finding = report.unverified_findings[0]
+        reason = "A finding cites a location outside the captured diff."
+        question = f"Where does the captured diff support the finding '{finding.title}'?"
+    elif finding := next(
+        (finding for finding in report.findings if finding.severity in {"critical", "high"}),
+        None,
+    ):
+        reason = "The reviewer reported a high or critical finding."
+        question = f"How should the finding '{finding.title}' be resolved before approval?"
+    else:
+        return report
+    return report.model_copy(
+        update={
+            "triage": ReviewTriage(
+                verdict="human_review_required", reason=reason, question=question
+            )
+        }
+    )
 
 
 def qualify_citations(report: ReviewReport, anchors: frozenset[Anchor] | None) -> ReviewReport:
     """Keep every assertion visible while separating unsupported citations."""
     if report.state != "ready" or report.citation_validation == "checked":
-        return report
+        return _check_report_triage(report)
     if anchors is None:
-        return report.model_copy(update={"citation_validation": "unavailable"})
+        return _check_report_triage(
+            report.model_copy(update={"citation_validation": "unavailable"})
+        )
     valid, rejected = [], []
     for finding in report.findings:
         target = valid if (finding.path, finding.side, finding.line) in anchors else rejected
         target.append(finding)
-    return report.model_copy(
-        update={
-            "citation_validation": "checked",
-            "findings": valid,
-            "unverified_findings": rejected,
-        }
+    return _check_report_triage(
+        report.model_copy(
+            update={
+                "citation_validation": "checked",
+                "findings": valid,
+                "unverified_findings": rejected,
+            }
+        )
     )
 
 
@@ -138,6 +200,7 @@ class ReviewSynthesis(FrozenModel):
     summary: str | None = None
     conflicts: list[SynthesisConflict] = Field(default_factory=list)
     follow_up: SpecialistFollowUp | None = None
+    triage: ReviewTriage | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ConsolidatedReviewReport(FrozenModel):
@@ -190,6 +253,11 @@ def report_instructions(review: ReviewPass) -> str:
         "head_sha": review.target.head_sha,
         "summary": "Summarize what you reviewed and any limits.",
         "findings": [],
+        "triage": {
+            "verdict": "human_review_required",
+            "reason": "Explain what needs human judgment or additional evidence.",
+            "question": "Ask the specific question a human needs to answer.",
+        },
     }
     return (
         f"End your final answer with exactly one {_REPORT_FENCE} fenced JSON block. "
@@ -205,7 +273,7 @@ def report_instructions(review: ReviewPass) -> str:
         "follow-up check when it would resolve an uncertainty. If you find no actionable "
         "issues, still report what you examined and why it appears consistent. Use an empty "
         "findings array if you found none. "
-        "Do not add extra JSON fields.\n"
+        f"{TRIAGE_INSTRUCTIONS} Do not add extra JSON fields.\n"
         f"{_REPORT_FENCE}\n{json.dumps(example, indent=2)}\n```"
     )
 
@@ -235,7 +303,10 @@ def _assistant_response(
 
 
 def _fenced_payload(
-    items: list[ConversationItem], fence: str, model: type[_Envelope]
+    items: list[ConversationItem],
+    fence: str,
+    model: type[_Envelope],
+    legacy: tuple[str, type[_Envelope]] | None,
 ) -> _Envelope | None:
     """Read one terminal tagged fence without retaining an oversized reply."""
     parts: list[str] = []
@@ -261,11 +332,19 @@ def _fenced_payload(
         parts.append("".join(text_parts))
 
     lines = "\n".join(parts).strip().split("\n")
-    markers = [index for index, line in enumerate(lines) if line.rstrip("\r") == fence]
+    formats = {fence: model}
+    if legacy is not None:
+        formats[legacy[0]] = legacy[1]
+    markers = [
+        (index, formats[marker])
+        for index, line in enumerate(lines)
+        if (marker := line.rstrip("\r")) in formats
+    ]
     if len(markers) != 1 or lines[-1] != "```":
         return None
+    index, envelope_type = markers[0]
     try:
-        return model.model_validate_json("\n".join(lines[markers[0] + 1 : -1]), strict=True)
+        return envelope_type.model_validate_json("\n".join(lines[index + 1 : -1]), strict=True)
     except ValidationError:
         return None
 
@@ -323,6 +402,7 @@ def read_native_envelope(
     model: type[_Envelope],
     *,
     accepts: Callable[[_Envelope], bool] | None = None,
+    legacy: tuple[str, type[_Envelope]] | None = None,
 ) -> tuple[ReportState, str | None, _Envelope | None]:
     """Read a terminal native reply from the bound reviewer without changing its state."""
     session_id = review.reviewer_session_id
@@ -337,6 +417,7 @@ def read_native_envelope(
         running=review.dispatch_status == "running",
         claude_skill=review.profile.skill if review.profile.harness == "claude-native" else None,
         accepts=accepts,
+        legacy=legacy,
     )
 
 
@@ -352,6 +433,7 @@ def read_native_turn(
     accepts_input: Callable[[MessageData], bool] | None = None,
     accepts: Callable[[_Envelope], bool] | None = None,
     recent_input: bool = False,
+    legacy: tuple[str, type[_Envelope]] | None = None,
 ) -> tuple[ReportState, str | None, _Envelope | None]:
     """Read a native reply and optionally require its preceding input."""
 
@@ -425,7 +507,9 @@ def read_native_turn(
     ]
     # Do not fall back to earlier text after an interrupted or partial final item.
     payload = (
-        _fenced_payload(completed, fence, model) if completed and latest is completed[0] else None
+        _fenced_payload(completed, fence, model, legacy)
+        if completed and latest is completed[0]
+        else None
     )
     if payload is not None and (accepts is None or accepts(payload)):
         if claude_skill is not None and not _has_claude_skill_launch(
@@ -453,6 +537,7 @@ def read_review_report(conversation_store: ConversationStore, review: ReviewPass
         review,
         _REPORT_FENCE,
         _ReportEnvelope,
+        legacy=(_LEGACY_REPORT_FENCE, _LegacyReportEnvelope),
         accepts=lambda envelope: (
             (envelope.review_id, envelope.base_sha, envelope.head_sha)
             == (review.id, review.target.base_sha, review.target.head_sha)
@@ -460,6 +545,12 @@ def read_review_report(conversation_store: ConversationStore, review: ReviewPass
     )
     if payload is None:
         return ReviewReport(state=state, message_id=message_id)
-    return ReviewReport(
-        state="ready", summary=payload.summary, findings=payload.findings, message_id=message_id
+    return _check_report_triage(
+        ReviewReport(
+            state="ready",
+            summary=payload.summary,
+            findings=payload.findings,
+            message_id=message_id,
+            triage=payload.triage if isinstance(payload, _ReportEnvelope) else None,
+        )
     )

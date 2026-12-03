@@ -2012,6 +2012,11 @@ def register_core_routes(
             },
             model_override=profile.model,
             reasoning_effort=profile.reasoning_effort,
+            terminal_launch_args=(
+                ["--no-approve", "--no-context-files", "--no-skills"]
+                if profile.harness == "pi-native" and profile.skill is None
+                else None
+            ),
             git=(
                 SessionGitOptions(
                     branch_name=f"studio-review/{session_id}", base_branch=target.head_sha

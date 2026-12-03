@@ -1502,6 +1502,7 @@ function startInboxPoller(
   handleThinkingLevelChange,
   isTurnActive,
   isCompacting,
+  validateReviewInput,
 ) {
   if (!config || !config.inboxDir || pi.__omnigentInboxPoller) return;
   // Bound the dedup set (FIFO eviction) — delivered files are unlinked, so a
@@ -1568,8 +1569,23 @@ function startInboxPoller(
           typeof isTurnActive === "function" && isTurnActive()
             ? "steer"
             : "followUp";
+        const skillName = /^\/skill:([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})(?= |$)/.exec(
+          payload.content,
+        )?.[1];
+        const skillCommand = skillName
+          ? pi.getCommands?.().find((command) => command.name === `skill:${skillName}`)
+          : undefined;
+        const expandSkill = skillCommand?.source === "skill";
+        if (validateReviewInput && !validateReviewInput(skillName, expandSkill)) {
+          if (id !== null) rememberSeen(id);
+          try {
+            fs.unlinkSync(fullPath);
+          } catch (_err) {}
+          continue;
+        }
         try {
-          pi.sendUserMessage(payload.content, { deliverAs });
+          const options = expandSkill ? { deliverAs, expandPromptTemplates: true } : { deliverAs };
+          pi.sendUserMessage(payload.content, options);
         } catch (_err) {
           // Leave the file to retry next tick, capped by attempt count.
           const key = id ?? fullPath;
@@ -2435,6 +2451,31 @@ module.exports = function (pi) {
         return idle === null ? agentRunning : !idle;
       },
       () => compacting,
+      config?.studioReview
+        ? (skillName, expandSkill) => {
+            const model = latestContext?.model;
+            const expected = config.reviewModel;
+            const modelMatches = !expected || (
+              expected.includes("/")
+                ? `${model?.provider}/${model?.id}` === expected
+                : model?.id === expected
+            );
+            const failure = !modelMatches
+              ? "Pi did not select the configured review model."
+              : skillName && !expandSkill
+                ? "The captured skill is unavailable in this Pi session."
+                : null;
+            if (!failure) return true;
+            postEvent(config, {
+              type: "external_session_status",
+              data: {
+                status: "failed", response_id: newResponseId("review-input"),
+                turn_completed: false, turn_outcome: "failed", failure_detail: failure,
+              },
+            });
+            return false;
+          }
+        : undefined,
     );
     markInputReady(config);
     const nativeSessionId =

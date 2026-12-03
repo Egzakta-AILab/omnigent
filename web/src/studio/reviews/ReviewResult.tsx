@@ -13,9 +13,22 @@ import {
   type ReviewFinding,
   type ReviewPass,
   type ReviewSource,
+  type ReviewTriage,
 } from "./api";
 
 const POLL_MS = 3_000;
+
+export function TriageRecommendation({ triage }: { triage: ReviewTriage }) {
+  return (
+    <section aria-label="Agent recommendation" className="space-y-1">
+      <h3 className="font-medium">
+        {triage.verdict === "bot_may_approve" ? "Agent recommends approval" : "Human review needed"}
+      </h3>
+      <p>{triage.reason}</p>
+      {triage.question && <p>{triage.question}</p>}
+    </section>
+  );
+}
 
 export function uniqueReviewFindings(findings: ReviewFinding[] | undefined) {
   return new Map(findings?.map((finding) => [JSON.stringify(finding), finding]));
@@ -206,6 +219,7 @@ export function ReviewResult({
           {report.data?.summary && (
             <ReadableMarkdown className="text-sm">{report.data.summary}</ReadableMarkdown>
           )}
+          {report.data?.triage && <TriageRecommendation triage={report.data.triage} />}
           {standalone && <h3 className="font-medium">Findings ({findings.size})</h3>}
           {report.data?.citation_validation === "unavailable" && (
             <p className="text-muted-foreground">This run has no saved diff for citation checks.</p>

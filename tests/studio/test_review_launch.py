@@ -91,6 +91,16 @@ def test_workspace_role_guides_private_review_of_captured_diff(captured):
         review_prompt(review, "diff --git a/main.py b/main.py", "Return structured findings.")
 
 
+def test_pi_review_uses_its_native_skill_command(captured):
+    _, review = captured
+    review = review.model_copy(
+        update={"profile": review.profile.model_copy(update={"harness": "pi-native"})}
+    )
+    prompt = review_prompt(review, "diff --git a/main.py b/main.py", "Return structured findings.")
+    assert prompt.startswith("/skill:review Review the supplied pull request patch.")
+    assert "Return structured findings." in prompt
+
+
 @pytest.mark.parametrize("planning", [False, True])
 def test_project_review_assigns_product_scenario_and_evidence(captured, planning):
     _, review = captured

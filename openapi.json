@@ -1222,7 +1222,8 @@
           "harness": {
             "enum": [
               "codex-native",
-              "claude-native"
+              "claude-native",
+              "pi-native"
             ],
             "title": "Harness",
             "type": "string"
@@ -1371,7 +1372,8 @@
           "harness": {
             "enum": [
               "codex-native",
-              "claude-native"
+              "claude-native",
+              "pi-native"
             ],
             "title": "Harness",
             "type": "string"
@@ -10277,7 +10279,8 @@
           "harness": {
             "enum": [
               "codex-native",
-              "claude-native"
+              "claude-native",
+              "pi-native"
             ],
             "title": "Harness",
             "type": "string"
@@ -10578,7 +10581,8 @@
           "harness": {
             "enum": [
               "codex-native",
-              "claude-native"
+              "claude-native",
+              "pi-native"
             ],
             "title": "Harness",
             "type": "string"
@@ -10727,6 +10731,16 @@
             ],
             "title": "Summary"
           },
+          "triage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewTriage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "unverified_findings": {
             "items": {
               "$ref": "#/components/schemas/ReviewFinding"
@@ -10793,7 +10807,8 @@
               {
                 "enum": [
                   "codex-native",
-                  "claude-native"
+                  "claude-native",
+                  "pi-native"
                 ],
                 "type": "string"
               },
@@ -11043,6 +11058,16 @@
               }
             ],
             "title": "Summary"
+          },
+          "triage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReviewTriage"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -11148,6 +11173,45 @@
           "head_sha"
         ],
         "title": "ReviewTarget",
+        "type": "object"
+      },
+      "ReviewTriage": {
+        "additionalProperties": false,
+        "properties": {
+          "question": {
+            "anyOf": [
+              {
+                "maxLength": 600,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          },
+          "reason": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Reason",
+            "type": "string"
+          },
+          "verdict": {
+            "enum": [
+              "bot_may_approve",
+              "human_review_required"
+            ],
+            "title": "Verdict",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "reason",
+          "question"
+        ],
+        "title": "ReviewTriage",
         "type": "object"
       },
       "ReviewerAssignment": {
@@ -18665,7 +18729,8 @@
           "harness": {
             "enum": [
               "codex-native",
-              "claude-native"
+              "claude-native",
+              "pi-native"
             ],
             "title": "Harness",
             "type": "string"

@@ -39,6 +39,7 @@ import {
   listReviews,
   matchesReviewRevision,
   REVIEW_HARNESS_LABELS,
+  isReviewHarness,
   reviewProfilesPath,
   type ProjectReviewMember,
   type ProjectReviewWorkspace,
@@ -46,7 +47,6 @@ import {
   startReviewRun,
   type CaptureReview,
   type CaptureReviewRun,
-  type ReviewHarness,
   type ReviewPage,
   type ReviewPass,
   type ReviewRun,
@@ -348,10 +348,8 @@ function ReviewForm({
   const reviewers = (agents.data ?? []).flatMap((agent) => {
     const harness = canonicalNativeHarness(agent.harness ?? "");
     const wrapper = nativeCodingAgentForAgentName(agent.name);
-    return agent.builtin === true &&
-      wrapper?.harness === harness &&
-      (harness === "codex-native" || harness === "claude-native")
-      ? [{ ...agent, harness: harness as ReviewHarness }]
+    return agent.builtin === true && wrapper?.harness === harness && isReviewHarness(harness)
+      ? [{ ...agent, harness }]
       : [];
   });
   const previousReviewer =

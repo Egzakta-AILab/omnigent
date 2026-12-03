@@ -96,6 +96,7 @@ def _view(row: Revision, roles: set[str], *, details: bool) -> Record:
             can_ask=bool(roles & {"author", "asked", "lead"}),
             evidence_status=result.get("status", "unverified"),
             shadow=result.get("shadow"),
+            agent_triage=result.get("agent_triage", {}),
         )
         for proof in summary["proofs"]:
             proof["allowed_actions"] = []

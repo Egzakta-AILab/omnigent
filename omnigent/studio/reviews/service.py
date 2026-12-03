@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Literal
+from typing import Annotated
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -27,6 +27,7 @@ from omnigent.studio.reviews.models import (
     MAX_RUN_REVIEWERS,
     BoundedText,
     CaptureResult,
+    ReviewHarness,
     ReviewProfile,
     ReviewRole,
     ReviewRoleDigest,
@@ -50,7 +51,7 @@ class CaptureReviewRequest(BaseModel):
     expected_base_sha: Sha
     expected_head_sha: Sha
     agent_id: Annotated[str, StringConstraints(min_length=1, max_length=128)]
-    harness: Literal["codex-native", "claude-native"]
+    harness: ReviewHarness
     skill: BoundedText | None = None
     model: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None
     reasoning_effort: Annotated[str, StringConstraints(min_length=1, max_length=256)] | None = None

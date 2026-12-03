@@ -71,10 +71,6 @@ class GitHubCapture:
             or pr["base"]["ref"] != request.base_ref
             or pr["base"]["sha"] != request.base_sha
             or pr["head"]["sha"] != request.head_sha
-            or (
-                pr["draft"] is not False
-                and not any(x["name"] == "studio:review" for x in pr["labels"])
-            )
         ):
             raise HTTPException(409, "Review is stale or the pull request is ineligible")
         return pr
@@ -171,6 +167,11 @@ class GitHubCapture:
             )
             for lens in selected
         }
+        if not selected:
+            selected.append("general")
+            profiles["general"] = (
+                "Review the complete change against the captured review instructions."
+            )
         services: dict[str, str] = {}
         if services_sha:
             for entry in policy["context"]:
@@ -183,8 +184,9 @@ class GitHubCapture:
                 for path in entry["files"]:
                     services[path] = self.file(entry["repository"], path, services_sha)
         # Recheck eligibility after immutable policy and evidence collection.
-        self.pull(request)
+        pr = self.pull(request)
         return {
+            "draft": pr["draft"],
             "selected_lenses": selected,
             "protected_paths": protected,
             "component_count": component_count,

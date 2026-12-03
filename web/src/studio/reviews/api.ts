@@ -1,7 +1,7 @@
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 
-export type ReviewHarness = "codex-native" | "claude-native";
+export type ReviewHarness = keyof typeof REVIEW_HARNESS_LABELS;
 
 export interface ReviewProfileDefaults {
   harness?: ReviewHarness | null;
@@ -38,19 +38,22 @@ interface ReviewProfileEditorCatalog {
 
 export const REVIEW_PROFILE_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const REVISION = /^[0-9a-f]{64}$/;
-export const REVIEW_HARNESS_LABELS: Record<ReviewHarness, string> = {
+export const REVIEW_HARNESS_LABELS = {
   "codex-native": "Codex",
   "claude-native": "Claude Code",
+  "pi-native": "Pi",
 };
+
+export function isReviewHarness(value: unknown): value is ReviewHarness {
+  return typeof value === "string" && Object.hasOwn(REVIEW_HARNESS_LABELS, value);
+}
 
 function hasValidDefaults(defaults: ReviewProfileDefaults | null | undefined): boolean {
   return (
     defaults == null ||
     (typeof defaults === "object" &&
       !Array.isArray(defaults) &&
-      (defaults.harness == null ||
-        defaults.harness === "codex-native" ||
-        defaults.harness === "claude-native") &&
+      (defaults.harness == null || isReviewHarness(defaults.harness)) &&
       (defaults.model == null || typeof defaults.model === "string") &&
       (defaults.reasoning_effort == null || typeof defaults.reasoning_effort === "string"))
   );
@@ -106,7 +109,14 @@ export interface ReviewFinding {
   line: number;
 }
 
+export interface ReviewTriage {
+  verdict: "bot_may_approve" | "human_review_required";
+  reason: string;
+  question: string | null;
+}
+
 export interface ReviewReport {
+  triage?: ReviewTriage | null;
   state: "pending" | "incomplete" | "ready";
   summary: string | null;
   findings: ReviewFinding[];
@@ -181,6 +191,7 @@ export interface ReviewRunPage {
 }
 
 export interface ReviewSynthesis {
+  triage?: ReviewTriage | null;
   state: "pending" | "incomplete" | "ready" | "unknown";
   summary: string | null;
   conflicts: { finding_keys: [string, string]; detail: string }[];

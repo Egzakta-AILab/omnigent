@@ -1159,31 +1159,31 @@ def antigravity_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
 
 
 def pi_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
-    """
-    Pi exposes no *extra* discoverable skills to the menu.
+    """List portable Pi skill directories; the live Pi session verifies invocation."""
+    if not ctx.is_native or not ctx.roots or ctx.skills_filter == "none":
+        return []
+    from omnigent.harnesses.pi_native.credentials import PI_CODING_AGENT_DIR_ENV_VAR
 
-    Pi has its **own** host-skill mechanism: it loads bundle skills via
-    ``--skill`` (already carried by ``spec.skills``, which the runner
-    unions in separately) and runs its own auto-discovery at runtime,
-    sourcing from Pi's internal extension layout. omnigent can't enumerate
-    that layout to name/resolve those skills for the menu, so listing any
-    would risk surfacing a command Pi can't invoke. Hence the explicit
-    no-op (under-report when unsure).
-
-    This is why Pi gets a dedicated provider rather than the generic
-    ``~/.claude/skills`` fallback: the fallback's skills are resolvable by
-    omnigent on harnesses that have *no* host-skill mechanism of their own
-    (the unregistered SDK/CLI harnesses — antigravity, qwen — which route a
-    typed skill through omnigent's own resolve+inject), but Pi's competing,
-    unenumerable mechanism makes that fallback unsafe. The distinction is
-    "does the harness own an unenumerable host-skill mechanism", not the
-    vendor.
-
-    :param ctx: Session discovery context (unused).
-    :returns: Always an empty list.
-    """
-    del ctx
-    return []
+    workspace = ctx.roots[0]
+    override = os.environ.get(PI_CODING_AGENT_DIR_ENV_VAR, "").strip()
+    agent_dir = workspace / Path(override).expanduser() if override else ctx.home / ".pi" / "agent"
+    directories = [
+        workspace / ".pi" / "skills",
+        *(
+            root / ".agents" / "skills"
+            for root in repo_scope_dirs(workspace, home=ctx.home, outside_repo="ancestors")
+        ),
+        agent_dir / "skills",
+        ctx.home / ".agents" / "skills",
+    ]
+    names = set(ctx.skills_filter) if isinstance(ctx.skills_filter, list) else None
+    skills = []
+    for directory in directories:
+        for skill in _discover_skills(directory, skipped=[]):
+            name = skill.display_name or skill.name
+            if names is None or name in names:
+                skills.append(replace(skill, name=name, display_name=None))
+    return skills
 
 
 def devin_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:

@@ -108,13 +108,14 @@ def review_prompt(
     if skill is not None:
         if SKILL_NAME.fullmatch(skill) is None:
             raise ValueError("Choose a skill with a supported native invocation name")
-        invocation = (
-            f"${skill} "
-            if review.profile.harness == "codex-native"
-            else (
+        if review.profile.harness == "pi-native":
+            invocation = f"/skill:{skill} "
+        elif review.profile.harness == "codex-native":
+            invocation = f"${skill} "
+        else:
+            invocation = (
                 f"First load `{skill}` using the native Skill tool with `skill` set to `{skill}`. "
             )
-        )
     role_guidance = ""
     planning = review.run_role == "coordinator"
     investigation = _investigates_project_pr(review.target)

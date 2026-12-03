@@ -713,17 +713,33 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+def test_pi_discovers_native_and_portable_skill_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    repository = tmp_path / "repo"
+    workspace = repository / "app"
+    agent_dir = tmp_path / "pi-agent"
+    (repository / ".git").mkdir(parents=True)
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(agent_dir))
+    _write_skill(workspace / ".pi" / "skills", "project-skill")
+    _write_skill(repository / ".agents" / "skills", "portable-skill")
+    _write_skill(tmp_path / ".agents" / "skills", "outside-repository")
+    _write_skill(agent_dir / "skills", "renamed-directory")
+    user_skill = agent_dir / "skills" / "renamed-directory" / "SKILL.md"
+    user_skill.write_text(
+        user_skill.read_text().replace("name: renamed-directory", "name: user-skill")
+    )
+    _write_skill(home / ".pi" / "agent" / "skills", "unused-agent-dir")
+    _write_skill(home / ".agents" / "skills", "global-portable")
+    expected = {"project-skill", "portable-skill", "user-skill", "global-portable"}
+    assert {
+        skill.name for skill in resolve_harness_skills(_ctx(workspace, home), "pi-native")
+    } == expected
+    filtered = _ctx(workspace, home, ["user-skill"])
+    assert [skill.name for skill in resolve_harness_skills(filtered, "pi-native")] == [
+        "user-skill"
+    ]
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(

@@ -32,7 +32,7 @@ const harnesses = [];
 // Build a fresh extension instance with its own temp inbox directory. Each call
 // produces independent closure state (activeResponseId, pendingInterruptUntil,
 // latestContext, ...).
-function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
+function makeHarness({ captureEvents = false, existingTools = [], reviewModel } = {}) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-inbox-"));
   const inboxDir = path.join(fixtureRoot, "inbox");
   fs.mkdirSync(inboxDir);
@@ -43,6 +43,7 @@ function makeHarness({ captureEvents = false, existingTools = [] } = {}) {
   const config = captureEvents
     ? { inboxDir, bridgeDir: inboxDir, serverUrl: "http://mock", sessionId: "conv_test" }
     : { inboxDir, bridgeDir: inboxDir };
+  if (reviewModel) Object.assign(config, { studioReview: true, reviewModel });
   fs.writeFileSync(configPath, JSON.stringify(config));
   process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
 
@@ -665,6 +666,35 @@ async function testSessionStartMarksInputReady() {
   );
 }
 
+async function testReviewSkillRequiresNativeCommandAndPinnedModel() {
+  const h = makeHarness({ captureEvents: true, reviewModel: "openai/review-model" });
+  const ctx = makeCtx({ idle: true });
+  ctx.model = { provider: "openai", id: "review-model" };
+  const delivered = [];
+  h.pi.getCommands = () => [{ name: "skill:review", source: "skill" }];
+  h.pi.sendUserMessage = (content, options) => delivered.push({ content, options });
+  await h.handlers.session_start({}, ctx);
+  async function queue(id, content) {
+    const payloadPath = path.join(h.inboxDir, `${id}.json`);
+    fs.writeFileSync(payloadPath, JSON.stringify({ id, type: "user_message", content }));
+    const deadline = Date.now() + 3000;
+    while (fs.existsSync(payloadPath)) {
+      if (Date.now() > deadline) throw new Error("review prompt was not consumed by poller");
+      await sleep(20);
+    }
+  }
+  await queue("native-skill", "/skill:review Review the captured revision.");
+  await queue("other-command", "/other-command");
+  await queue("missing-skill", "/skill:missing Review the captured revision.");
+  ctx.model = { provider: "other", id: "review-model" };
+  await queue("wrong-model", "/skill:review Review the captured revision.");
+  assert("Pi received the skill and ordinary text only", delivered.length === 2);
+  assert("Pi expands its real skill", delivered[0]?.options.expandPromptTemplates === true);
+  assert("Pi does not expand an unrelated command", !delivered[1]?.options.expandPromptTemplates);
+  const failures = h.postedEvents.filter((event) => event.data?.status === "failed");
+  assert("Pi publishes both rejected reviewer inputs", failures.length === 2);
+}
+
 async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
   const h = makeHarness({ captureEvents: true });
   const ctx = makeCtx({ idle: true });
@@ -731,6 +761,7 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
   try {
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
+    await testReviewSkillRequiresNativeCommandAndPinnedModel();
     await testQueuedPromptDuringStartupStaysRunningUntilAgentEnd();
     await testRunningIdleShareResponseId();
     await testTaskPlanPublishesTodos();

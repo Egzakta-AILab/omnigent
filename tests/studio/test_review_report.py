@@ -24,10 +24,13 @@ from omnigent.studio.reviews.report import (
     ReviewerRunReport,
     ReviewFinding,
     ReviewReport,
+    ReviewSynthesis,
+    ReviewTriage,
     consolidate_reports,
     read_review_report,
     report_instructions,
 )
+from omnigent.studio.reviews.synthesis import qualify_synthesis
 
 
 class _MessageAttributes(TypedDict, total=False):
@@ -79,9 +82,9 @@ def review() -> ReviewPass:
     )
 
 
-def _report(review: ReviewPass, **changes: object) -> str:
+def _report(review: ReviewPass, *, version: int = 1, **changes: object) -> str:
     return (
-        "```studio-review-v1\n"
+        f"```studio-review-v{version}\n"
         + json.dumps(
             {
                 "review_id": review.id,
@@ -404,6 +407,7 @@ def test_reads_a_claude_report_split_across_persisted_text_blocks(review: Review
     assert report.findings[0].path == "src/action handler.py"
     assert report.findings[0].side == "head"
     assert report.findings[0].line == 17
+    assert report.triage is None
     store.list_items.assert_any_call(
         review.reviewer_session_id, order="desc", type="message", limit=24
     )
@@ -443,7 +447,97 @@ def test_instructions_provide_a_valid_envelope_with_the_bound_revision(review: R
     report = read_review_report(store, review)
     assert report.state == "ready"
     assert report.findings == []
+    assert report.triage is not None
+    assert report.triage.verdict == "human_review_required"
+    assert report.triage.question
     store.list_items.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("version", "triage", "state"),
+    [
+        (
+            2,
+            {"verdict": "bot_may_approve", "reason": "Coverage is sufficient.", "question": None},
+            "ready",
+        ),
+        (
+            2,
+            {"verdict": "human_review_required", "reason": "Scope is unclear.", "question": None},
+            "incomplete",
+        ),
+        (
+            2,
+            {"verdict": "human_review_required", "reason": "Scope is unclear.", "question": " "},
+            "incomplete",
+        ),
+        (
+            2,
+            {
+                "verdict": "bot_may_approve",
+                "reason": "Coverage is sufficient.",
+                "question": "Proceed?",
+            },
+            "incomplete",
+        ),
+        (2, None, "incomplete"),
+        (
+            1,
+            {"verdict": "bot_may_approve", "reason": "Coverage is sufficient.", "question": None},
+            "incomplete",
+        ),
+    ],
+)
+def test_versioned_reports_enforce_triage(
+    review: ReviewPass, version: int, triage: dict[str, object] | None, state: str
+) -> None:
+    review = review.model_copy(
+        update={"profile": review.profile.model_copy(update={"harness": "codex-native"})}
+    )
+    changes = {"triage": triage, "findings": []} if triage is not None else {}
+    store = _transcript(review, _message(_report(review, version=version, **changes)))
+    report = read_review_report(store, review)
+    assert report.state == state
+    assert report.model_dump().get("triage") == (triage if state == "ready" else None)
+
+
+def test_approval_verdict_does_not_override_a_high_finding(review: ReviewPass) -> None:
+    review = review.model_copy(
+        update={"profile": review.profile.model_copy(update={"harness": "codex-native"})}
+    )
+    answer = _report(
+        review,
+        version=2,
+        triage={
+            "verdict": "bot_may_approve",
+            "reason": "Coverage is sufficient.",
+            "question": None,
+        },
+    )
+    report = read_review_report(_transcript(review, _message(answer)), review)
+    assert report.state == "ready"
+    assert report.triage is not None
+    assert report.triage.verdict == "human_review_required"
+    assert report.triage.question and "Duplicate write" in report.triage.question
+
+
+def test_a_legacy_specialist_report_cannot_enable_synthesis_approval(review: ReviewPass) -> None:
+    review = review.model_copy(
+        update={"profile": review.profile.model_copy(update={"harness": "codex-native"})}
+    )
+    store = _transcript(review, _message(_report(review, findings=[])))
+    specialist = read_review_report(store, review)
+    assert specialist.state == "ready"
+    assert specialist.triage is None
+    consolidated = consolidate_reports([ReviewerRunReport(review_id=review.id, report=specialist)])
+    synthesis = ReviewSynthesis(
+        state="ready",
+        triage=ReviewTriage(
+            verdict="bot_may_approve", reason="Coverage is sufficient.", question=None
+        ),
+    )
+    result = qualify_synthesis(synthesis, consolidated)
+    assert result.triage is not None and result.triage.verdict == "human_review_required"
 
 
 @pytest.mark.parametrize(
@@ -668,10 +762,25 @@ def test_consolidation_keeps_provenance_and_disagreements():
     assert result.reviewers[2].report.state == "incomplete"
 
 
-def test_automated_receipt_binds_first_turn_command_and_citation(review: ReviewPass) -> None:
-    from omnigent.studio.reviews.automated import FENCE, native_result
+@pytest.mark.parametrize("legacy", [False, True])
+def test_automated_receipt_binds_first_turn_command_and_citation(
+    review: ReviewPass, legacy: bool
+) -> None:
+    from omnigent.studio.reviews.automated import FENCE, LEGACY_FENCE, lens_prompt, native_result
 
-    prompt = "Review the frozen KVARK revision"
+    capture = {
+        "repository": "example/project",
+        "base_sha": review.target.base_sha,
+        "head_sha": review.target.head_sha,
+        "files": [{"filename": "backend/limit.py"}],
+        "services_revision": "a" * 40,
+        "services": {},
+        "instructions": "Review the frozen revision",
+        "profiles": {"product": "Inspect the changed boundary."},
+    }
+    prompt = lens_prompt(review, capture, "product")
+    legacy_prompt = lens_prompt(review, capture, "product", legacy=True)
+    fence = LEGACY_FENCE if legacy else FENCE
     claim = {
         "path": "backend/limit.py",
         "line": 1,
@@ -689,8 +798,14 @@ def test_automated_receipt_binds_first_turn_command_and_citation(review: ReviewP
         "proofs": [claim],
         "walkthrough": [],
     }
-    first = _message(f"{FENCE}\n{json.dumps(payload)}\n```", identifier="first")
-    spoof = _message(f"{FENCE}\n{json.dumps({**payload, 'proofs': []})}\n```", identifier="spoof")
+    if not legacy:
+        payload["triage"] = {
+            "verdict": "human_review_required",
+            "reason": "Observed failure",
+            "question": "Can this ship?",
+        }
+    first = _message(f"{fence}\n{json.dumps(payload)}\n```", identifier="first")
+    spoof = _message(f"{fence}\n{json.dumps({**payload, 'proofs': []})}\n```", identifier="spoof")
     reply, call = _claude_skill_items(review)
     assert isinstance(reply.data, FunctionCallOutputData)
     assert isinstance(call.data, FunctionCallData)
@@ -699,7 +814,7 @@ def test_automated_receipt_binds_first_turn_command_and_citation(review: ReviewP
     reply.data.output = "backend/limit.py:1: trailing whitespace"
     store = _transcript(
         review,
-        _message(prompt, user=True),
+        _message(legacy_prompt if legacy else prompt, user=True),
         first,
         _message("edit", user=True),
         spoof,
@@ -710,9 +825,20 @@ def test_automated_receipt_binds_first_turn_command_and_citation(review: ReviewP
         older_tool_items=(reply, call),
     )
     store.get_item.return_value = first
-    state, result = native_result(store, review, prompt)
+    state, result = native_result(store, review, prompt, legacy_prompt=legacy_prompt)
     assert state == "ready" and result and result.proofs[0].status == "check_failed"
+    assert (result.triage is None) == legacy
+    pi_review = review.model_copy(
+        update={"profile": review.profile.model_copy(update={"harness": "pi-native"})}
+    )
+    call.data.name = "bash"
+    _, pi_result = native_result(store, pi_review, prompt, legacy_prompt=legacy_prompt)
+    assert pi_result and pi_result.proofs[0].status == "check_failed"
     call.data.arguments = json.dumps({"command": "other"})
-    state, result = native_result(store, review, prompt)
+    state, result = native_result(store, review, prompt, legacy_prompt=legacy_prompt)
     assert state == "ready" and result and result.proofs[0].status == "unverified"
     assert native_result(store, review, "different input")[1] is None
+
+    wrong_prompt = prompt if legacy else legacy_prompt
+    store.list_items.return_value = PagedList(data=[_message(wrong_prompt, user=True), first])
+    assert native_result(store, review, prompt, legacy_prompt=legacy_prompt)[1] is None

@@ -49,6 +49,11 @@ afterEach(() => {
 it.each([false, true])(
   "opens the parsed report and exposes actions when backed by a saved run (%s)",
   async (savedRun) => {
+    const triage = {
+      verdict: "human_review_required",
+      reason: "The change affects authorization scope.",
+      question: "Which accounts should retain access to this record?",
+    };
     const finding = {
       title: "Cross-account access",
       severity: "high",
@@ -79,6 +84,7 @@ it.each([false, true])(
           state: "ready",
           summary: "The authorization change has one regression.",
           findings: [finding],
+          ...(savedRun ? { triage } : {}),
         });
       }
       if (String(input) === "/v1/studio/review-runs/run/report?include_finding_keys=true") {
@@ -99,12 +105,16 @@ it.each([false, true])(
     expect(screen.getByText("Cross-account access")).toBeVisible();
     expect(screen.getByText("src/auth.ts:8 · Head")).toBeVisible();
     if (savedRun) {
+      expect(screen.getByRole("heading", { name: "Human review needed" })).toBeVisible();
+      expect(screen.getByText(triage.reason)).toBeVisible();
+      expect(screen.getByText(triage.question)).toBeVisible();
       expect(await screen.findByRole("link", { name: "Open finding" })).toHaveAttribute(
         "href",
         "/reviews/run/discussion?finding=verified-anchor",
       );
       expect(screen.getByRole("link", { name: "Discuss review" })).toBeVisible();
     } else {
+      expect(screen.queryByRole("region", { name: "Agent recommendation" })).toBeNull();
       expect(screen.getByRole("heading", { name: "Earlier review" })).toBeVisible();
       expect(screen.getByRole("link", { name: "Ask in original transcript" })).toHaveAttribute(
         "href",
