@@ -122,6 +122,7 @@ class CaptureReviewRunRequest(BaseModel):
     required_reviewer_indices: list[Annotated[int, Field(strict=True, ge=0)]] = Field(
         default_factory=list, max_length=MAX_RUN_REVIEWERS
     )
+    github_report_repository_id: int | None = Field(default=None, strict=True, gt=0)
     collaborators: Annotated[list[AccountId], Field(max_length=MAX_REVIEW_COLLABORATORS)] = Field(
         default_factory=list
     )
@@ -164,12 +165,21 @@ class CaptureReviewRunRequest(BaseModel):
         return self
 
 
+def webhook_revision_key(
+    project_id: str, repository_id: int, number: int, base_sha: str, head_sha: str
+) -> str:
+    identity = [project_id, repository_id, number, base_sha, head_sha]
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
 def review_run_fingerprint(project_id: str, body: CaptureReviewRunRequest) -> str:
     excluded = {"coordinator", "required_reviewer_indices"} if body.coordinator is None else set()
     if not body.collaborators:
         excluded.add("collaborators")
     if not body.publishers:
         excluded.add("publishers")
+    if body.github_report_repository_id is None:
+        excluded.add("github_report_repository_id")
     payload = json.dumps(
         ["review.run.capture", project_id, body.model_dump(mode="json", exclude=excluded)],
         sort_keys=True,

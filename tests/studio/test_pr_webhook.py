@@ -18,6 +18,7 @@ from omnigent.studio.pr_webhook import (
     create_receiver,
 )
 from omnigent.studio.pr_webhook_inbox import WebhookInbox
+from omnigent.studio.reviews.github_report import REPORT_AUTH_HEADER, verify_report_request
 from tests._helpers.polling import poll_until_async
 
 _SECRET = b"a local webhook test secret of at least 32 bytes"
@@ -494,4 +495,71 @@ async def test_worker_starts_once_and_recovers_a_lost_acknowledgment_read_only(
     assert observed == methods
     assert inbox.recent()[0]["state"] == expected
     assert not inbox.enqueue(key, route.id, route.policy_digest, request.model_dump_json())
+    assert inbox.claim() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_policy", [False, True])
+async def test_opted_in_report_can_resume_without_restarting_review(
+    tmp_path: Path, route: WebhookRoute, change_policy: bool
+) -> None:
+    report_secret = bytes.fromhex("ab" * 32)
+    route = route.model_copy(update={"publish_github_report": True})
+    inbox = WebhookInbox(tmp_path / "reviews.db")
+    key = route.revision_key(17, _BASE, _HEAD)
+    payload = route.capture(17, _BASE, _HEAD).model_dump_json(exclude_defaults=True)
+    assert json.loads(payload)["github_report_repository_id"] == route.github_repository_id
+    assert inbox.enqueue(key, route.id, route.policy_digest, payload)
+    calls = []
+    capture_path = f"/v1/projects/{route.project_id}/studio/review-runs"
+    run_path = f"/v1/studio/review-runs/{'4' * 32}"
+    report_path = f"{run_path}/github-report"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path == capture_path:
+            return httpx.Response(200, json=_run(route))
+        if request.url.path == f"{run_path}/start":
+            return httpx.Response(200, json={"run": _run(route, launched=True)})
+        assert request.url.path == report_path
+        assert request.content.decode() == payload
+        assert verify_report_request(
+            report_secret,
+            "4" * 32,
+            bytearray(request.content),
+            request.headers[REPORT_AUTH_HEADER],
+        )
+        if calls.count(report_path) == 1:
+            raise httpx.ReadTimeout("lost publication acknowledgement")
+        return httpx.Response(
+            200,
+            json={
+                "state": "published",
+                "comment_id": 3,
+                "url": "https://github.com/example/project/pull/17#issuecomment-3",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="http://studio", transport=httpx.MockTransport(handle)
+    ) as studio:
+        for _ in range(3):
+            inbox = WebhookInbox(inbox.path)
+            with sqlite3.connect(inbox.path) as connection:
+                connection.execute("UPDATE deliveries SET available_at = 0")
+            claimed = inbox.claim()
+            assert claimed is not None
+            current_route = (
+                route.model_copy(update={"publish_github_report": False})
+                if change_policy and calls.count(report_path)
+                else route
+            )
+            worker = WebhookWorker(
+                inbox, {route.id: current_route}, studio, report_secret=report_secret
+            )
+            await worker.dispatch(claimed)
+    assert calls == [capture_path, f"{run_path}/start", report_path] + (
+        [] if change_policy else [report_path]
+    )
+    assert inbox.recent()[0]["state"] == ("report_skipped" if change_policy else "reported")
     assert inbox.claim() is None

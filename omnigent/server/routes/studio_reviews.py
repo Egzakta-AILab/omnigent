@@ -46,6 +46,7 @@ from omnigent.server.auth import (
     AuthProvider,
     SharingMode,
 )
+from omnigent.server.github_review_report import publish_github_review_report
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_filesystem import (
@@ -152,6 +153,14 @@ from omnigent.studio.reviews.followup import (
     follow_up_prompt,
     read_follow_up_turn,
 )
+from omnigent.studio.reviews.github_report import (
+    REPORT_AUTH_HEADER,
+    GitHubReviewReportResult,
+    advisory_body,
+    report_receiver_secret,
+    report_repository_allowed,
+    verify_report_request,
+)
 from omnigent.studio.reviews.hosted_check_models import (
     ApproveHostedCheck,
     HostedCheckJob,
@@ -207,6 +216,7 @@ from omnigent.studio.reviews.service import (
     CaptureUnavailableError,
     ReviewService,
     review_run_fingerprint,
+    webhook_revision_key,
 )
 from omnigent.studio.reviews.synthesis import (
     qualify_synthesis,
@@ -214,6 +224,7 @@ from omnigent.studio.reviews.synthesis import (
     synthesis_key,
     synthesis_prompt,
 )
+from omnigent.workspace_fs import WorkspaceReaderError
 
 if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -889,7 +900,8 @@ def create_studio_reviews_router(
         await require_owned_project(project_store, project_id, user_id)
         digest = review_run_fingerprint(project_id, body)
         if (
-            body.coordinator is None
+            body.github_report_repository_id is None
+            and body.coordinator is None
             and len(body.reviewers) == 1
             and await uses_isolated_task_review(project_store, project_id, user_id)
         ):
@@ -1864,6 +1876,102 @@ def create_studio_reviews_router(
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return await dispatch_review_continuation(request, coordinator, key, prompt, digest)
+
+    @router.post(
+        "/studio/review-runs/{run_id}/github-report",
+        response_model=GitHubReviewReportResult,
+        dependencies=_WRITE_GATES,
+        openapi_extra=_discussion_request_schema(CaptureReviewRunRequest),
+    )
+    async def publish_review_run_report(
+        request: Request,
+        response: Response,
+        run_id: str,
+        authorization: Annotated[
+            str | None,
+            Header(alias=REPORT_AUTH_HEADER, description="Required signature from the receiver."),
+        ] = None,
+    ) -> GitHubReviewReportResult:
+        response.headers["Cache-Control"] = "no-store"
+        secret = report_receiver_secret()
+        if secret is None or authorization is None:
+            raise HTTPException(403, "GitHub report receiver authorization is required")
+        payload = await _bounded_body(request, limit=128 * 1024)
+        if not verify_report_request(secret, run_id, payload, authorization):
+            raise HTTPException(403, "GitHub report receiver authorization is invalid")
+        try:
+            body = CaptureReviewRunRequest.model_validate_json(payload, strict=True)
+        except ValidationError as exc:
+            raise HTTPException(422, "The publication capture request is invalid") from exc
+        repository_id = body.github_report_repository_id
+        if repository_id is None or not report_repository_allowed(repository_id):
+            raise HTTPException(403, "GitHub report publication is disabled for this repository")
+        run = await owned_run(request, run_id)
+        owner = require_user(request, auth_provider)
+        target = run.target
+        project_id = target.source_project_id
+        if (
+            project_id is None
+            or project_id != os.environ.get("OMNIGENT_STUDIO_REPORT_PROJECT_ID")
+            or owner in (None, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC)
+        ):
+            raise HTTPException(403, "GitHub report publication is disabled for this project")
+        if target.candidate is not None or run.patch_sha256 is None:
+            raise HTTPException(409, "The run is not bound to a captured pull request")
+        reference = PullRequestRef.from_url(target.pr_url)
+        key = webhook_revision_key(
+            project_id, repository_id, reference.number, target.base_sha, target.head_sha
+        )
+        try:
+            capture = await asyncio.to_thread(
+                review_store.find_run_request,
+                owner_user_id=owner,
+                idempotency_key=f"studio-webhook-{key}",
+                request_hash=review_run_fingerprint(project_id, body),
+            )
+        except ReviewConflictError as exc:
+            raise HTTPException(409, "The run was not captured for GitHub publication") from exc
+        if capture is None or capture.id != run.id:
+            raise HTTPException(409, "The run was not captured for GitHub publication")
+
+        members = run.selected_reviewers()
+        if (
+            run.coordinator is not None
+            and run.coordinator.dispatch_status in {"failed", "cancelled"}
+        ) or any(member.dispatch_status in {"failed", "cancelled"} for member in members):
+            return GitHubReviewReportResult(state="incomplete")
+        if not members:
+            return GitHubReviewReportResult(state="waiting")
+        report = await get_review_run_report(request, response, run.id)
+        if any(member.report.state == "incomplete" for member in report.reviewers):
+            return GitHubReviewReportResult(state="incomplete")
+        if {member.id for member in members} != {
+            entry.review_id for entry in report.reviewers
+        } or any(entry.report.state != "ready" for entry in report.reviewers):
+            return GitHubReviewReportResult(state="waiting")
+        synthesis = report.synthesis
+        if run.coordinator is not None:
+            if synthesis is None:
+                await synthesize_review_run(request, run.id)
+                return GitHubReviewReportResult(state="waiting")
+            if synthesis.state == "pending":
+                return GitHubReviewReportResult(state="waiting")
+            if synthesis.state != "ready":
+                return GitHubReviewReportResult(state="incomplete")
+
+        await current_project_patch(request, target, owner, run.id)
+        try:
+            receipt = await asyncio.to_thread(
+                publish_github_review_report,
+                pr_url=target.pr_url,
+                github_repository_id=repository_id,
+                base_sha=target.base_sha,
+                head_sha=target.head_sha,
+                body=advisory_body(report),
+            )
+        except WorkspaceReaderError as exc:
+            raise HTTPException(exc.status, exc.message) from exc
+        return GitHubReviewReportResult.model_validate({"state": "published", **receipt})
 
     @router.post(
         "/studio/review-runs/{run_id}/follow-up/{phase}",

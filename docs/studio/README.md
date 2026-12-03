@@ -236,6 +236,44 @@ The automated queue's auto lane also requires the base policy checks to
 pass and every completed lens to recommend approval. Both recommendations
 and lane assignments are advisory.
 
+#### Publish one advisory report on the PR
+
+To post reports from a dedicated webhook project, install a GitHub App on
+the repositories whose contributors should see the reports. Grant the App
+pull request write permission. Set these values on the trusted Studio server:
+
+| Setting | Value |
+| --- | --- |
+| `OMNIGENT_STUDIO_REPORT_PROJECT_ID` | The dedicated webhook project ID owned by the bot's Studio account |
+| `OMNIGENT_STUDIO_REPORT_REPOSITORY_IDS` | Comma-separated numeric GitHub repository IDs allowed to receive reports |
+| `OMNIGENT_STUDIO_REPORT_RECEIVER_SECRET` | Receiver authentication secret, shared only by the receiver and Studio server |
+| `OMNIGENT_STUDIO_REPORT_GITHUB_APP_ID` | The numeric GitHub App ID |
+| `OMNIGENT_STUDIO_REPORT_GITHUB_APP_KEY_FILE` | Absolute path to a regular, owner-readable private key file with no group or other permissions |
+
+Generate the receiver secret from 32 random bytes encoded as 64 hex characters.
+Use a separate secret from the GitHub webhook signing secret. Configure the same
+value on the receiver and Studio server so each publication request can be signed.
+
+Mount the GitHub App key only on the server. In Kubernetes use a read-only regular file
+mount readable by the server UID. Keep the App private key out of the receiver
+and reviewer environments. Enable `"publish_github_report": true` on the
+receiver route and keep the route's numeric GitHub repository ID accurate.
+Choose this option only for a repository whose readers may see the aggregate
+recommendation and finding counts.
+
+After all selected reviewers finish, the receiver requests publication.
+Runs with an orchestrator also require its completed synthesis. Studio
+checks the capture and the live PR before writing. The App maintains one
+revision-stamped comment with the recommendation, evidence status and
+finding counts. A human-review verdict takes precedence. Findings, raw
+reviewer text, private transcripts and Linear content stay in Studio.
+This action posts an advisory comment. GitHub approval is a separate action.
+Run one publisher for a repository, or share its lock directory across replicas.
+GitHub issue comments do not support atomic revision-conditional writes. Studio
+stamps both revisions, checks them around publication, and attempts to mark a
+report superseded when it detects a race. A GitHub outage can delay reconciliation.
+The receiver status shows `reported` and the GitHub comment ID after readback.
+
 #### Run the receiver with Compose
 
 Start the Studio server and sign in as the non-admin bot that owns the project

@@ -1487,6 +1487,19 @@
               }
             ]
           },
+          "github_report_repository_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Github Report Repository Id"
+          },
           "publishers": {
             "items": {
               "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,128}$",
@@ -5059,6 +5072,49 @@
           "output"
         ],
         "title": "FunctionCallOutputData",
+        "type": "object"
+      },
+      "GitHubReviewReportResult": {
+        "additionalProperties": false,
+        "properties": {
+          "comment_id": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment Id"
+          },
+          "state": {
+            "enum": [
+              "waiting",
+              "incomplete",
+              "published"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "GitHubReviewReportResult",
         "type": "object"
       },
       "GrantPermissionRequest": {
@@ -35932,6 +35988,142 @@
           }
         },
         "summary": "Advance Review Follow Up",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/studio/review-runs/{run_id}/github-report": {
+      "post": {
+        "operationId": "publish_review_run_report_v1_studio_review_runs__run_id__github_report_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Required signature from the receiver.",
+            "in": "header",
+            "name": "X-Studio-Report-Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required signature from the receiver.",
+              "title": "X-Studio-Report-Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "Each member uses the same project checkout and captured revision.",
+                "properties": {
+                  "collaborators": {
+                    "items": {
+                      "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,128}$",
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "title": "Collaborators",
+                    "type": "array"
+                  },
+                  "coordinator": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/CaptureProjectReviewRequest"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "github_report_repository_id": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Github Report Repository Id"
+                  },
+                  "publishers": {
+                    "items": {
+                      "pattern": "^[^\\s\\x00-\\x1f\\x7f]{1,128}$",
+                      "type": "string"
+                    },
+                    "maxItems": 32,
+                    "title": "Publishers",
+                    "type": "array"
+                  },
+                  "required_reviewer_indices": {
+                    "items": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "maxItems": 16,
+                    "title": "Required Reviewer Indices",
+                    "type": "array"
+                  },
+                  "reviewers": {
+                    "items": {
+                      "$ref": "#/components/schemas/CaptureProjectReviewRequest"
+                    },
+                    "maxItems": 16,
+                    "minItems": 1,
+                    "title": "Reviewers",
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "reviewers"
+                ],
+                "title": "CaptureReviewRunRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitHubReviewReportResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Publish Review Run Report",
         "tags": [
           "sessions"
         ]
