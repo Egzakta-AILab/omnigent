@@ -38,7 +38,9 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.session_pull_request_store import PullRequestReport, SessionPullRequestStore
 from omnigent.stores.studio_review_store import StudioReviewStore
+from omnigent.studio.reviews.github_report import REPORT_AUTH_HEADER, sign_report_request
 from omnigent.studio.reviews.models import ReviewTarget
+from omnigent.studio.reviews.service import webhook_revision_key
 
 ALICE = "alice@example.test"
 BOB = "bob@example.test"
@@ -822,6 +824,86 @@ async def test_coordinator_approval_checks_revision_and_dispatches_only_selected
     assert fixed["reviewers"][0]["report"]["state"] == "ready"
     assert fixed["findings"] == []
     assert (await review_client.get(f"{path}/report", headers=headers)).json()["findings"]
+
+    # Publication requires an explicit webhook capture and the configured project owner.
+    github_body = {"reviewers": [member], "github_report_repository_id": 123}
+    github_report_path = f"{task_path}/github-report"
+    report_secret = bytes.fromhex("ab" * 32)
+
+    async def request_publication(path: str, *, sign_for: str | None = None):
+        payload = json.dumps(github_body).encode()
+        return await review_client.post(
+            path,
+            headers={
+                **headers,
+                "Content-Type": "application/json",
+                REPORT_AUTH_HEADER: sign_report_request(
+                    report_secret, sign_for or path.split("/")[-2], payload
+                ),
+            },
+            content=payload,
+        )
+
+    disabled = await review_client.post(github_report_path, headers=headers, json=github_body)
+    assert disabled.status_code == 403
+    monkeypatch.setenv("OMNIGENT_STUDIO_REPORT_PROJECT_ID", project.id)
+    monkeypatch.setenv("OMNIGENT_STUDIO_REPORT_RECEIVER_SECRET", report_secret.hex())
+    monkeypatch.setenv("OMNIGENT_STUDIO_REPORT_REPOSITORY_IDS", "234")
+    denied_repo = await request_publication(github_report_path)
+    assert denied_repo.status_code == 403
+    monkeypatch.setenv("OMNIGENT_STUDIO_REPORT_REPOSITORY_IDS", "123, 234")
+    unauthorized = await request_publication(github_report_path)
+    assert unauthorized.status_code == 409
+    key = webhook_revision_key(project.id, 123, target.pr_number, BASE_SHA, provider_head)
+    github_capture = await review_client.post(
+        capture_path,
+        headers={**headers, "Idempotency-Key": f"studio-webhook-{key}"},
+        json=github_body,
+    )
+    assert github_capture.is_success, github_capture.text
+    github_run_path = f"/v1/studio/review-runs/{github_capture.json()['id']}"
+    github_report_path = f"{github_run_path}/github-report"
+    started = await review_client.post(f"{github_run_path}/start", headers=headers, json={})
+    assert started.is_success and started.json()["errors"] == {}
+    github_reviewer = started.json()["run"]["reviewers"][0]
+
+    published = Mock(return_value={"comment_id": 1, "url": f"{target.pr_url}#issuecomment-1"})
+    monkeypatch.setattr(
+        "omnigent.server.routes.studio_reviews.publish_github_review_report", published
+    )
+    unsigned = await review_client.post(github_report_path, headers=headers, json=github_body)
+    assert unsigned.status_code == 403
+    cross_run = await request_publication(github_report_path, sign_for=first.json()["id"])
+    assert cross_run.status_code == 403
+    waiting = await request_publication(github_report_path)
+    assert waiting.json()["state"] == "waiting"
+    published.assert_not_called()
+    append_reply(
+        github_reviewer["reviewer_session_id"],
+        "studio-review-v2",
+        {
+            "review_id": github_reviewer["id"],
+            "base_sha": BASE_SHA,
+            "head_sha": provider_head,
+            "summary": "Private Linear title",
+            "findings": [],
+            "triage": {
+                "verdict": "human_review_required",
+                "reason": "Private command and transcript text",
+                "question": "Private discussion question",
+            },
+        },
+    )
+    receipt = await request_publication(github_report_path)
+    assert receipt.json()["state"] == "published", receipt.text
+    published.assert_called_once()
+    args = published.call_args.kwargs
+    assert args["github_repository_id"] == 123 and args["head_sha"] == provider_head
+    assert "Human review required" in args["body"] and "Private" not in args["body"]
+    provider_head = "d" * 40
+    stale_report = await request_publication(github_report_path)
+    assert stale_report.status_code == 409
+    published.assert_called_once()
 
 
 @pytest.mark.parametrize("synced", [True, False], ids=["associated", "not-yet-synced"])

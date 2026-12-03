@@ -76,7 +76,7 @@ class WebhookInbox:
                 return False
             pending = connection.execute(
                 "SELECT count(*) FROM deliveries "
-                "WHERE state IN ('queued','capturing','starting','drafting')"
+                "WHERE state IN ('queued','capturing','starting','drafting','reporting')"
             ).fetchone()[0]
             if pending >= _MAX_PENDING:
                 raise InboxFull
@@ -94,13 +94,18 @@ class WebhookInbox:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """SELECT key, route, policy, payload, state, run_id, attempts
-                   FROM deliveries WHERE state IN ('queued','capturing','starting','drafting')
+                   FROM deliveries
+                   WHERE state IN ('queued','capturing','starting','drafting','reporting')
                    AND available_at <= ? ORDER BY available_at, key LIMIT 1""",
                 (now,),
             ).fetchone()
             if row is None:
                 return None
-            state = row["state"] if row["state"] in ("starting", "drafting") else "capturing"
+            state = (
+                row["state"]
+                if row["state"] in ("starting", "drafting", "reporting")
+                else "capturing"
+            )
             attempts = row["attempts"] + int(state != "starting")
             lease = uuid.uuid4().hex
             connection.execute(
@@ -130,13 +135,23 @@ class WebhookInbox:
             )
             return cursor.rowcount == 1
 
-    def finish(self, job: Delivery, state: str, detail: str, *, delay: float = 0) -> bool:
+    def finish(
+        self,
+        job: Delivery,
+        state: str,
+        detail: str,
+        *,
+        delay: float = 0,
+        reset_attempts: bool = False,
+    ) -> bool:
         now = time.time()
         with self._connection() as connection:
             cursor = connection.execute(
                 """UPDATE deliveries SET state = ?, detail = ?, lease = NULL,
-                   available_at = ?, updated_at = ? WHERE key = ? AND lease = ?""",
-                (state, detail, now + delay, now, job.key, job.lease),
+                   available_at = ?, updated_at = ?,
+                   attempts = CASE WHEN ? THEN 0 ELSE attempts END
+                   WHERE key = ? AND lease = ?""",
+                (state, detail, now + delay, now, reset_attempts, job.key, job.lease),
             )
             return cursor.rowcount == 1
 

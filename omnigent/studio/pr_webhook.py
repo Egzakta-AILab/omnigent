@@ -36,6 +36,13 @@ from omnigent.studio.reviews.discussion import (
     AccountId,
     ReportDraftResult,
 )
+from omnigent.studio.reviews.github_report import (
+    REPORT_AUTH_HEADER,
+    REPORT_SECRET_ENV,
+    GitHubReviewReportResult,
+    report_receiver_secret,
+    sign_report_request,
+)
 from omnigent.studio.reviews.models import (
     MAX_RUN_REVIEWERS,
     FrozenModel,
@@ -45,16 +52,20 @@ from omnigent.studio.reviews.models import (
     Sha,
     require_uuid,
 )
-from omnigent.studio.reviews.service import CaptureProjectReviewRequest, CaptureReviewRunRequest
+from omnigent.studio.reviews.service import (
+    CaptureProjectReviewRequest,
+    CaptureReviewRunRequest,
+    webhook_revision_key,
+)
 from omnigent.studio.setup import validate_server_url
 from omnigent.util.reasoning_effort import EFFORT_VALUES, validate_effort
 
 _logger = logging.getLogger(__name__)
 _MAX_BODY = 1024 * 1024
 _MAX_CAPTURE_ATTEMPTS = 3
-_MAX_DRAFT_ATTEMPTS = 240
+_MAX_REPORT_POLL_ATTEMPTS = 240
 _MAX_ACTIVE_DELIVERIES = 2
-_DRAFT_POLL_SECONDS = 15
+_REPORT_POLL_SECONDS = 15
 _REQUEST_SECONDS = 150
 _ACTIONS = {"opened", "reopened", "synchronize", "ready_for_review"}
 _RECOVERABLE_CAPTURE_STATUS = {408, 429, 500, 502, 503, 504}
@@ -119,6 +130,7 @@ class WebhookRoute(FrozenModel):
     review_drafts: bool = True
     review_forks: bool = False
     prepare_inline_drafts: bool = Field(default=False, strict=True)
+    publish_github_report: bool = Field(default=False, strict=True)
     reviewers: list[ReviewerSettings] = Field(min_length=1, max_length=MAX_RUN_REVIEWERS)
     coordinator: ReviewerSettings | None = None
     required_reviewer_indices: list[int] = Field(default_factory=list)
@@ -147,7 +159,12 @@ class WebhookRoute(FrozenModel):
     def policy_digest(self) -> str:
         excluded = {
             field
-            for field in ("collaborators", "publishers", "prepare_inline_drafts")
+            for field in (
+                "collaborators",
+                "publishers",
+                "prepare_inline_drafts",
+                "publish_github_report",
+            )
             if not getattr(self, field)
         }
         return hashlib.sha256(self.model_dump_json(exclude=excluded).encode()).hexdigest()
@@ -170,12 +187,14 @@ class WebhookRoute(FrozenModel):
                 "required_reviewer_indices": self.required_reviewer_indices,
                 "collaborators": self.collaborators,
                 "publishers": self.publishers,
+                "github_report_repository_id": (
+                    self.github_repository_id if self.publish_github_report else None
+                ),
             }
         )
 
     def revision_key(self, number: int, base: str, head: str) -> str:
-        identity = [self.project_id, self.github_repository_id, number, base, head]
-        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        return webhook_revision_key(self.project_id, self.github_repository_id, number, base, head)
 
 
 class WebhookConfig(FrozenModel):
@@ -235,11 +254,17 @@ def _check_signature(payload: bytearray, signature: str, secret: bytes) -> None:
 
 class WebhookWorker:
     def __init__(
-        self, inbox: WebhookInbox, routes: dict[str, WebhookRoute], studio: httpx.AsyncClient
+        self,
+        inbox: WebhookInbox,
+        routes: dict[str, WebhookRoute],
+        studio: httpx.AsyncClient,
+        *,
+        report_secret: bytes | None = None,
     ) -> None:
         self.inbox = inbox
         self.routes = routes
         self.studio = studio
+        self.report_secret = report_secret
 
     @staticmethod
     def _validated_run(
@@ -359,60 +384,130 @@ class WebhookWorker:
     async def _after_start(
         self, job: Delivery, route: WebhookRoute, state: str, detail: str
     ) -> None:
-        if route.prepare_inline_drafts and state in {"started", "awaiting_plan"}:
-            await asyncio.to_thread(self.inbox.finish, job, "drafting", state)
-        else:
-            await asyncio.to_thread(self.inbox.finish, job, state, detail)
-
-    async def _prepare_drafts(self, job: Delivery) -> None:
-        assert job.run_id is not None
-        if job.attempts > _MAX_DRAFT_ATTEMPTS:
-            await asyncio.to_thread(self.inbox.finish, job, "draft_failed", "report_wait_expired")
-            return
-        state, detail = "drafting", "report_waiting"
-        try:
-            async with asyncio.timeout(_REQUEST_SECONDS):
-                response = await self.studio.post(
-                    f"v1/studio/review-runs/{job.run_id}/discussion/inline-drafts/from-report",
-                    json={},
+        if state in {"started", "awaiting_plan"}:
+            if route.prepare_inline_drafts:
+                await asyncio.to_thread(self.inbox.finish, job, "drafting", state)
+                return
+            if route.publish_github_report:
+                await asyncio.to_thread(
+                    self.inbox.finish, job, "reporting", state, reset_attempts=True
                 )
-            response.raise_for_status()
-            result = ReportDraftResult.model_validate(response.json())
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            if status == 409:
-                state, detail = "draft_skipped", "revision_or_draft_conflict"
-            elif status not in _RECOVERABLE_CAPTURE_STATUS:
-                state, detail = "draft_failed", f"draft_http_{status}"
-            else:
-                detail = f"draft_http_{status}"
-        except (httpx.HTTPError, TimeoutError):
-            detail = "draft_response_unavailable"
-        except ValueError:
-            state, detail = "draft_failed", "invalid_draft_receipt"
+                return
+        await asyncio.to_thread(self.inbox.finish, job, state, detail)
+
+    async def _prepare_drafts(self, job: Delivery, route: WebhookRoute) -> None:
+        assert job.run_id is not None
+        state, detail = "drafting", "report_waiting"
+        if job.attempts > _MAX_REPORT_POLL_ATTEMPTS:
+            state, detail = "draft_failed", "report_wait_expired"
         else:
-            if result.state == "prepared":
-                state, detail = "drafted", f"eligible={result.eligible};created={result.created}"
-            elif result.state == "incomplete":
-                state, detail = "draft_skipped", "report_incomplete"
+            try:
+                async with asyncio.timeout(_REQUEST_SECONDS):
+                    response = await self.studio.post(
+                        f"v1/studio/review-runs/{job.run_id}/discussion/inline-drafts/from-report",
+                        json={},
+                    )
+                response.raise_for_status()
+                result = ReportDraftResult.model_validate(response.json())
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status == 409:
+                    state, detail = "draft_skipped", "revision_or_draft_conflict"
+                elif status not in _RECOVERABLE_CAPTURE_STATUS:
+                    state, detail = "draft_failed", f"draft_http_{status}"
+                else:
+                    detail = f"draft_http_{status}"
+            except (httpx.HTTPError, TimeoutError):
+                detail = "draft_response_unavailable"
+            except ValueError:
+                state, detail = "draft_failed", "invalid_draft_receipt"
+            else:
+                if result.state == "prepared":
+                    state, detail = (
+                        "drafted",
+                        f"eligible={result.eligible};created={result.created}",
+                    )
+                elif result.state == "incomplete":
+                    state, detail = "draft_skipped", "report_incomplete"
+        if state != "drafting" and route.publish_github_report:
+            await asyncio.to_thread(
+                self.inbox.finish, job, "reporting", f"{state}:{detail}", reset_attempts=True
+            )
+            return
         await asyncio.to_thread(
             self.inbox.finish,
             job,
             state,
             detail,
-            delay=_DRAFT_POLL_SECONDS if state == "drafting" else 0,
+            delay=_REPORT_POLL_SECONDS if state == "drafting" else 0,
+        )
+
+    async def _publish_report(self, job: Delivery) -> None:
+        assert job.run_id is not None
+        if self.report_secret is None:
+            await asyncio.to_thread(
+                self.inbox.finish, job, "report_failed", "publication_key_missing"
+            )
+            return
+        if job.attempts > _MAX_REPORT_POLL_ATTEMPTS:
+            await asyncio.to_thread(self.inbox.finish, job, "report_failed", "report_wait_expired")
+            return
+        state, detail = "reporting", "report_waiting"
+        payload = job.payload.encode("utf-8")
+        try:
+            async with asyncio.timeout(_REQUEST_SECONDS):
+                response = await self.studio.post(
+                    f"v1/studio/review-runs/{job.run_id}/github-report",
+                    content=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        REPORT_AUTH_HEADER: sign_report_request(
+                            self.report_secret, job.run_id, payload
+                        ),
+                    },
+                )
+            response.raise_for_status()
+            result = GitHubReviewReportResult.model_validate(response.json())
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 409:
+                state, detail = "report_skipped", "revision_or_capture_conflict"
+            elif status not in _RECOVERABLE_CAPTURE_STATUS:
+                state, detail = "report_failed", f"report_http_{status}"
+            else:
+                detail = f"report_http_{status}"
+        except (httpx.HTTPError, TimeoutError):
+            detail = "report_response_unavailable"
+        except ValueError:
+            state, detail = "report_failed", "invalid_report_receipt"
+        else:
+            if result.state == "published":
+                state, detail = "reported", f"comment_id={result.comment_id}"
+            elif result.state == "incomplete":
+                state, detail = "report_skipped", "report_incomplete"
+        await asyncio.to_thread(
+            self.inbox.finish,
+            job,
+            state,
+            detail,
+            delay=_REPORT_POLL_SECONDS if state == "reporting" else 0,
         )
 
     async def dispatch(self, job: Delivery) -> None:
         route = self.routes.get(job.route)
         if route is None or route.policy_digest != job.policy:
-            state = {"starting": "unconfirmed", "drafting": "draft_skipped"}.get(
-                job.state, "skipped"
-            )
+            state = {
+                "starting": "unconfirmed",
+                "drafting": "draft_skipped",
+                "reporting": "report_skipped",
+            }.get(job.state, "skipped")
             await asyncio.to_thread(self.inbox.finish, job, state, "policy_changed")
             return
         if job.state == "drafting":
-            await self._prepare_drafts(job)
+            await self._prepare_drafts(job, route)
+            return
+        if job.state == "reporting":
+            await self._publish_report(job)
             return
         request = CaptureReviewRunRequest.model_validate_json(job.payload)
         if job.state == "starting":
@@ -495,18 +590,29 @@ def create_receiver(
     inbox: WebhookInbox,
     studio: httpx.AsyncClient,
     secrets: dict[str, bytes],
+    *,
+    report_secret: bytes | None = None,
 ) -> FastAPI:
     routes = {route.id: route for route in config.routes}
     if routes.keys() != secrets.keys() or any(len(secret) < 32 for secret in secrets.values()):
         raise ValueError("Set a webhook secret of at least 32 bytes for each configured route")
     if len(set(secrets.values())) != len(secrets):
         raise ValueError("Give each webhook route a different secret")
+    if any(route.publish_github_report for route in config.routes):
+        if report_secret is None or len(report_secret) != 32:
+            raise ValueError(f"Set a separate 32-byte hexadecimal {REPORT_SECRET_ENV}")
+        if any(
+            secret == report_secret or secret.lower() == report_secret.hex().encode()
+            for secret in secrets.values()
+        ):
+            raise ValueError("Use a different secret for GitHub report authorization")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         async with studio:
             task = asyncio.create_task(
-                WebhookWorker(inbox, routes, studio).run(), name="studio-pr-webhooks"
+                WebhookWorker(inbox, routes, studio, report_secret=report_secret).run(),
+                name="studio-pr-webhooks",
             )
             try:
                 yield
@@ -634,7 +740,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         secrets = {
             route.id: os.environ.get(route.secret_env, "").encode() for route in config.routes
         }
-        app = create_receiver(config, inbox, studio, secrets)
+        report_secret = (
+            report_receiver_secret()
+            if any(route.publish_github_report for route in config.routes)
+            else None
+        )
+        if report_secret is not None and token.lower() == report_secret.hex():
+            raise ValueError(
+                "Use a different key from the Studio bot token for report authorization"
+            )
+        app = create_receiver(config, inbox, studio, secrets, report_secret=report_secret)
     except ValidationError:
         parser.error("The webhook configuration is invalid")
     except (OSError, sqlite3.Error, ValueError) as exc:

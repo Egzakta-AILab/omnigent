@@ -44,6 +44,17 @@ _APP_JWT_TTL_S = 540
 _APP_JWT_CLOCK_SKEW_S = 30
 
 
+def mint_github_app_jwt(app_id: str, private_key: str) -> str:
+    """Sign a short-lived GitHub App JWT with the configured RSA key."""
+    now = int(time.time())
+    payload = {
+        "iat": now - _APP_JWT_CLOCK_SKEW_S,
+        "exp": now + _APP_JWT_TTL_S,
+        "iss": app_id,
+    }
+    return jwt.encode(payload, private_key, algorithm="RS256")
+
+
 @dataclass(frozen=True)
 class GitHubTokenSet:
     """Result of a code exchange or refresh.
@@ -113,13 +124,7 @@ class GitHubAppConfig:
         """
         if not self.app_id or not self.private_key:
             raise RuntimeError("app JWT requires OMNIGENT_GITHUB_APP_ID and a private key")
-        now = int(time.time())
-        payload = {
-            "iat": now - _APP_JWT_CLOCK_SKEW_S,
-            "exp": now + _APP_JWT_TTL_S,
-            "iss": self.app_id,
-        }
-        return jwt.encode(payload, self.private_key, algorithm="RS256")
+        return mint_github_app_jwt(self.app_id, self.private_key)
 
     def code_exchange_fields(self, code: str) -> dict[str, str]:
         """Form fields for exchanging an authorization code for a token.
