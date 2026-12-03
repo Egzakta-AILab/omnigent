@@ -994,6 +994,8 @@ def test_native_pi_preserves_append_discovery(
     ] == [str(paths[value].resolve()) if value in paths else value for value in expected]
     if user_args:
         assert args[-len(user_args) :] == user_args
+    if "--no-approve" in user_args:
+        assert "--approve" not in args
     if mode == "replace":
         assert args[args.index("--system-prompt") + 1] == str(paths["authored"])
         assert args[-2:] == ["--system-prompt", "User base"]
@@ -1005,6 +1007,7 @@ async def _launch_pi_terminal_args(
     *,
     model_override: str | None,
     agent_spec: AgentSpec | None = None,
+    studio_review: bool = False,
 ) -> list[str]:
     import omnigent.harnesses.pi_native.bridge as pi_native_bridge
     import omnigent.harnesses.pi_native.credentials as pi_native_credentials
@@ -1044,6 +1047,7 @@ async def _launch_pi_terminal_args(
             terminal_launch_args=None,
             external_session_id=None,
             model_override=model_override,
+            studio_review=studio_review,
         )
 
     monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _fake_launch_config)
@@ -1099,6 +1103,24 @@ async def test_auto_create_pi_terminal_spec_pinned_own_login_reference_passes_th
     assert "--provider" not in args
     assert "--model" in args
     assert args[args.index("--model") + 1] == "openai-codex/gpt-5.6-sol"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed", [False, True])
+async def test_pi_reviewer_does_not_fall_back_from_selected_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    model = "omnigent/openai/gpt-4o-mini" if managed else "openai/gpt-4o-mini"
+    if not managed:
+        with pytest.raises(ValueError, match="another provider"):
+            await _launch_pi_terminal_args(
+                tmp_path, monkeypatch, model_override=model, studio_review=True
+            )
+        return
+    args = await _launch_pi_terminal_args(
+        tmp_path, monkeypatch, model_override=model, studio_review=True
+    )
+    assert args[args.index("--model") + 1] == model
 
 
 @pytest.mark.asyncio

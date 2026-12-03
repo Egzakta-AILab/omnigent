@@ -180,7 +180,7 @@ so use a sandbox with only the credentials the reviewers need.
 Each route pins a repository ID, allowed base branches, a project, a host
 directory, and a roster. Use the canonical absolute workspace path reported
 by that host. Add more routes for other repositories in a meta workspace.
-Keep drafts and fork PRs disabled unless you want that route to review them.
+Drafts are reviewed by default. Set `review_drafts` to false to wait until ready for review. Fork reviews require a separate opt-in.
 
 ```json
 {
@@ -201,7 +201,9 @@ Keep drafts and fork PRs disabled unless you want that route to review them.
       "reviewers": [
         {
           "agent_id": "33333333333333333333333333333333",
-          "harness": "codex-native",
+          "harness": "pi-native",
+          "model": "omnigent/gpt-6.2-sol",
+          "reasoning_effort": "medium",
           "profile_id": "backend",
           "profile_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
@@ -210,6 +212,29 @@ Keep drafts and fork PRs disabled unless you want that route to review them.
   ]
 }
 ```
+
+Set the reviewer ID to the built-in Pi agent on your installation. Each Pi
+reviewer and coordinator needs a trusted project profile selected by
+`profile_id` and `profile_digest`. Omit `skill` from these settings.
+
+Supply the OpenAI API key through the review host's provider configuration.
+For a standard Omnigent-managed OpenAI key provider, use the advertised model
+ID, such as `omnigent/gpt-6.2-sol`. For a host using Pi's own OpenAI credentials,
+use Pi's advertised ID, such as `openai/gpt-6.2-sol`. If the host has an inference
+binding, use the ID advertised by the host's model picker. Keep credentials on
+the dedicated review host. Qualify the selected model and pinned profile with
+a real review before enabling the route.
+
+For the existing product-pack queue, set `harness`, `model`, and
+`reasoning_effort` in `OMNIGENT_STUDIO_REVIEW_PROJECT` on the Studio server.
+Omitting the harness preserves the existing Claude configuration. Choose
+one intake mechanism per repository to avoid duplicate reviews.
+
+A completed reviewer can recommend bot approval or request human review.
+Open the Studio report to read the reason and the question for the reviewer.
+The automated queue's auto lane also requires the base policy checks to
+pass and every completed lens to recommend approval. Both recommendations
+and lane assignments are advisory.
 
 #### Run the receiver with Compose
 

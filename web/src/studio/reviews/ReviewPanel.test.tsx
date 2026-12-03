@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
@@ -41,6 +41,13 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
         name: "claude-native-ui",
         display_name: "Claude Code",
         harness: "claude-native",
+        builtin: true,
+      },
+      {
+        id: "pi",
+        name: "pi-native-ui",
+        display_name: "Pi",
+        harness: "pi-native",
         builtin: true,
       },
     ],
@@ -196,6 +203,12 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
     const baseSha = "1".repeat(40);
     const headSha = "2".repeat(40);
     const capturePath = "/v1/projects/project/studio/reviews";
+    const piModel = "openai/gpt-6.2-sol";
+    const triage = {
+      verdict: "human_review_required",
+      reason: "The rollout assumption needs confirmation.",
+      question: "Which installations still use the legacy configuration?",
+    };
     const profile = { id: "backend", label: "Backend", digest: "b".repeat(64) };
     const security = { id: "security", label: "Security", digest: "c".repeat(64) };
     const bot = {
@@ -229,7 +242,10 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
         workspace: "/selected workspace",
         repository_path: "nested/repo",
       },
-      profile: { harness: "codex-native", role: profile },
+      profile:
+        mode === "run"
+          ? { harness: "pi-native", model: piModel, role: profile }
+          : { harness: "codex-native", role: profile },
       dispatch_status: "not_requested",
     };
     const launched = {
@@ -242,7 +258,7 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
       ...launched,
       id: "other",
       reviewer_session_id: "other",
-      profile: { ...captured.profile, role: security },
+      profile: { harness: "codex-native", role: security },
     };
     const run = {
       id: "run",
@@ -360,7 +376,7 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
                   ],
                   findings: [{ finding, review_ids: ["review"] }],
                   synthesis: synthesisRequested
-                    ? { state: "ready", summary: "Coordinator synthesis", conflicts: [] }
+                    ? { state: "ready", summary: "Coordinator synthesis", conflicts: [], triage }
                     : null,
                 }
               : { proposal: { state: "ready", plan, digest }, reviewers: [], findings: [] },
@@ -392,6 +408,9 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
         });
       }
       if (path.endsWith("/codex-native/model-options")) return Response.json({ models: [] });
+      if (path.endsWith("/pi-native/model-options")) {
+        return Response.json({ models: [{ id: piModel, displayName: "GPT-6.2 Sol" }] });
+      }
       if (path === "/v1/skills") return Response.json({ skills: [] });
       if (path === "/v1/studio/reviews/review") return Response.json(launched);
       if (path === "/v1/studio/reviews/review/report") {
@@ -480,6 +499,10 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
       expect(posts[2]).toEqual({ path: `${runPath}/start`, body: { proposal_digest: digest } });
       await user.click(screen.getByRole("button", { name: "Consolidate with Orchestrator" }));
       expect(await screen.findByText("Coordinator synthesis")).toBeVisible();
+      const recommendation = within(screen.getByRole("region", { name: "Agent recommendation" }));
+      expect(recommendation.getByRole("heading", { name: "Human review needed" })).toBeVisible();
+      expect(recommendation.getByText(triage.reason)).toBeVisible();
+      expect(recommendation.getByText(triage.question)).toBeVisible();
       expect(posts[3]?.path).toBe(`${runPath}/synthesis`);
       return;
     }
@@ -495,10 +518,15 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
       expect(screen.queryByRole("option", { name: "Orchestrator" })).toBeNull();
       await user.click(await screen.findByRole("option", { name: "Backend" }));
       await user.click(screen.getByRole("combobox", { name: "Reviewer" }));
-      await user.click(await screen.findByRole("option", { name: "Codex" }));
+      await user.click(await screen.findByRole("option", { name: "Pi" }));
+      await user.click(screen.getByText("Model and workspace settings", { exact: false }));
+      await user.click(await screen.findByRole("combobox", { name: "Model" }));
+      await user.click(await screen.findByRole("option", { name: "GPT-6.2 Sol" }));
       await user.click(screen.getByRole("button", { name: "Add reviewer" }));
       await user.click(screen.getByRole("combobox", { name: "Reviewer profile" }));
       await user.click(await screen.findByRole("option", { name: "Security" }));
+      await user.click(screen.getByRole("combobox", { name: "Reviewer" }));
+      await user.click(await screen.findByRole("option", { name: "Codex" }));
       await user.click(screen.getByRole("button", { name: "Add reviewer" }));
       await user.click(screen.getByRole("button", { name: "Run selected reviewers" }));
       expect(await screen.findByText("2 / 2 reports ready")).toBeVisible();
@@ -507,7 +535,14 @@ it.each(["single", "run", "coordinated", "bot"] as const)(
       expect(posts.map((entry) => entry.path)).toEqual([runsPath, `${runPath}/start`]);
       expect(posts[0].body).toMatchObject({
         reviewers: [
-          { profile_id: "backend", host_id: "selected-host", expected_head_sha: headSha },
+          {
+            agent_id: "pi",
+            harness: "pi-native",
+            model: piModel,
+            profile_id: "backend",
+            host_id: "selected-host",
+            expected_head_sha: headSha,
+          },
           { profile_id: "security", host_id: "selected-host", expected_head_sha: headSha },
         ],
       });

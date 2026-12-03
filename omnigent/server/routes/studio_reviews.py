@@ -36,8 +36,8 @@ from omnigent.errors import OmnigentError
 from omnigent.extensions.review_panel import creator_pilot_enabled
 from omnigent.harness_availability import reported_harness_availability
 from omnigent.native.native_coding_agents import (
-    CLAUDE_NATIVE_AGENT_NAME,
     native_coding_agent_for_agent_name,
+    native_coding_agent_for_harness,
 )
 from omnigent.runner.session_prs import PullRequestRef
 from omnigent.server.auth import (
@@ -159,6 +159,7 @@ from omnigent.studio.reviews.hosted_check_models import (
 )
 from omnigent.studio.reviews.launch import SKILL_NAME, review_prompt, run_review, verified_patch
 from omnigent.studio.reviews.models import (
+    REVIEW_HARNESSES,
     CandidateReviewOrigin,
     CaptureResult,
     ReviewEvent,
@@ -207,7 +208,12 @@ from omnigent.studio.reviews.service import (
     ReviewService,
     review_run_fingerprint,
 )
-from omnigent.studio.reviews.synthesis import read_synthesis, synthesis_key, synthesis_prompt
+from omnigent.studio.reviews.synthesis import (
+    qualify_synthesis,
+    read_synthesis,
+    synthesis_key,
+    synthesis_prompt,
+)
 
 if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -1250,7 +1256,7 @@ def create_studio_reviews_router(
                 or agent.id != builtin_agent_id(agent.name)
                 or str(agent.version) != profile.agent_version
             ):
-                raise HTTPException(409, "Choose a current built-in Codex or Claude reviewer")
+                raise HTTPException(409, "Choose a current built-in Codex, Claude, or Pi reviewer")
 
         async def prepare() -> str:
             await validate_profile()
@@ -1510,14 +1516,20 @@ def create_studio_reviews_router(
         if (target.base_sha, target.head_sha) != (capture["base_sha"], capture["head_sha"]):
             raise HTTPException(409, "The review checkout is no longer on the queued revision")
         digest = hashlib.sha256(capture["profiles"][lens].encode()).hexdigest()
+        harness = cfg.get("harness", "claude-native")
+        if harness not in REVIEW_HARNESSES:
+            raise ValueError("Choose a supported native reviewer harness")
+        native = native_coding_agent_for_harness(harness)
+        assert native is not None
         settings = CaptureReviewRequest(
             expected_base_sha=target.base_sha,
             expected_head_sha=target.head_sha,
-            agent_id=builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
-            harness="claude-native",
+            agent_id=builtin_agent_id(native.agent_name),
+            harness=harness,
             profile_id=lens,
             profile_digest=digest,
             model=cfg.get("model"),
+            reasoning_effort=cfg.get("reasoning_effort"),
         )
         profile = (await resolve_profile(actor, settings)).model_copy(
             update={"role": ReviewRole(id=lens, label=lens, digest=digest)}
@@ -1531,7 +1543,10 @@ def create_studio_reviews_router(
             profile=profile,
         )
         review = receipt.review
+        if review.profile != profile:
+            raise HTTPException(409, "The automated reviewer configuration changed")
         prompt = automated.lens_prompt(review, capture, lens)
+        legacy_prompt = automated.lens_prompt(review, capture, lens, legacy=True)
         try:
             review = await launch_member(
                 request, review, f"studio-review-start-{review.id}", run=None, frozen_prompt=prompt
@@ -1541,7 +1556,11 @@ def create_studio_reviews_router(
             await verify_report_session(review)
             while True:
                 state, result = await asyncio.to_thread(
-                    automated.native_result, conversation_store, review, prompt
+                    automated.native_result,
+                    conversation_store,
+                    review,
+                    prompt,
+                    legacy_prompt=legacy_prompt,
                 )
                 if result is not None:
                     return result
@@ -1664,7 +1683,7 @@ def create_studio_reviews_router(
                 report.model_dump_json(exclude={"citation_validation", "unverified_findings"}),
             )
             return qualify_citations(ReviewReport.model_validate_json(snapshot), anchors)
-        return report
+        return qualify_citations(report, anchors) if report.triage is not None else report
 
     @router.get("/studio/reviews/{review_id}/report", response_model=ReviewReport)
     async def get_review_report(
@@ -1786,6 +1805,7 @@ def create_studio_reviews_router(
                         result.model_dump_json(),
                     )
                     result = ReviewSynthesis.model_validate_json(saved)
+            result = qualify_synthesis(result, report)
             report = report.model_copy(update={"synthesis": result})
             if result.follow_up is not None:
                 report = report.model_copy(
@@ -2874,7 +2894,7 @@ def create_studio_reviews_router(
         native = native_coding_agent_for_agent_name(agent.name)
         harness = native.harness if native is not None else None
         if (
-            harness not in ("codex-native", "claude-native")
+            harness not in REVIEW_HARNESSES
             or agent.session_id is not None
             or not agent.operator_authored
             or agent.id != builtin_agent_id(agent.name)
@@ -2883,7 +2903,7 @@ def create_studio_reviews_router(
                 and (captured.agent_version != str(agent.version) or captured.harness != harness)
             )
         ):
-            raise HTTPException(409, "Choose a current built-in Codex or Claude agent")
+            raise HTTPException(409, "Choose a current built-in Codex, Claude, or Pi agent")
         model, effort = validate_session_model_metadata(
             model_override=captured.model if captured else body.model,
             reasoning_effort=captured.reasoning_effort if captured else body.reasoning_effort,

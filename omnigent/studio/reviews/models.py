@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
     BaseModel,
@@ -25,7 +25,8 @@ ReviewRoleDigest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 ReviewProfileEditorRevision = Annotated[
     str, StringConstraints(pattern=r"^(?:[0-9a-f]{64}:)?(?:[0-9a-f]{64}|missing)$")
 ]
-ReviewHarness = Literal["codex-native", "claude-native"]
+ReviewHarness = Literal["codex-native", "claude-native", "pi-native"]
+REVIEW_HARNESSES = get_args(ReviewHarness)
 ReviewRoleLabel = Annotated[str, StringConstraints(min_length=1, max_length=128)]
 ReviewRoleDescription = Annotated[str, StringConstraints(max_length=512)]
 MAX_REVIEW_INSTRUCTION_BYTES = 8 * 1024

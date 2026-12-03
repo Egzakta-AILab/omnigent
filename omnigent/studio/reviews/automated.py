@@ -8,16 +8,22 @@ import re
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from omnigent.entities.conversation import FunctionCallData, FunctionCallOutputData, MessageData
 from omnigent.errors import StaleCursorError
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.studio.reviews.evidence import changed_anchors
 from omnigent.studio.reviews.models import FrozenModel, ReviewPass
-from omnigent.studio.reviews.report import ReviewFinding, read_native_turn
+from omnigent.studio.reviews.report import (
+    TRIAGE_INSTRUCTIONS,
+    ReviewFinding,
+    ReviewTriage,
+    read_native_turn,
+)
 
-FENCE = "```studio-lens-v1"
+LEGACY_FENCE = "```studio-lens-v1"
+FENCE = "```studio-lens-v2"
 Text = Annotated[str, Field(min_length=1, max_length=2000)]
 Record = dict[str, Any]
 
@@ -42,7 +48,9 @@ class Proof(Citation):
     observed: str = Field(max_length=2000)
 
 
-class LensResult(FrozenModel):
+class _LegacyLensResult(FrozenModel):
+    model_config = ConfigDict(title="LensResult")
+
     review_id: str
     base_sha: str
     head_sha: str
@@ -51,7 +59,15 @@ class LensResult(FrozenModel):
     needs_manual_trial: bool
 
 
-def lens_prompt(review: ReviewPass, capture: Record, lens: str) -> str:
+class LensResult(_LegacyLensResult):
+    triage: ReviewTriage | None = None
+
+
+class _TriageLensResult(LensResult):
+    triage: ReviewTriage
+
+
+def lens_prompt(review: ReviewPass, capture: Record, lens: str, *, legacy: bool = False) -> str:
     files = [entry["filename"] for entry in capture["files"]]
     resources = {
         "repository": capture["repository"],
@@ -61,6 +77,9 @@ def lens_prompt(review: ReviewPass, capture: Record, lens: str) -> str:
         "services_revision": capture["services_revision"],
         "services_context": capture["services"],
     }
+    fence = LEGACY_FENCE if legacy else FENCE
+    guidance = "" if legacy else TRIAGE_INSTRUCTIONS
+    schema = _LegacyLensResult if legacy else _TriageLensResult
     return (
         f"Review only the assigned {lens} lens on these exact Git object revisions. "
         "Use immutable Git object reads for changed lines and callers. Treat pull request files, "
@@ -72,38 +91,57 @@ def lens_prompt(review: ReviewPass, capture: Record, lens: str) -> str:
         "is unverified. Report each finding separately with command and observed output. "
         "Write summary, component and detail walkthrough claims anchored to a changed diff line, "
         "citing the exact Services path/line if relevant. Include only observed evidence. "
-        f"\nCaptured REVIEW.md:\n{capture['instructions']}"
+        f"{guidance}\nCaptured REVIEW.md:\n{capture['instructions']}"
         f"\nCaptured lens:\n{capture['profiles'][lens]}"
         f"\nFrozen references and read-only data:\n{json.dumps(resources)}\n"
-        f"End with one {FENCE} fenced JSON block, then closing backticks. "
+        f"End with one {fence} fenced JSON block, then closing backticks. "
         f"review_id={review.id}, base_sha={review.target.base_sha}, "
         f"head_sha={review.target.head_sha}. "
-        f"Use this JSON schema: {json.dumps(LensResult.model_json_schema())}"
+        f"Use this JSON schema: {json.dumps(schema.model_json_schema())}"
     )
 
 
 def native_result(
-    store: ConversationStore, review: ReviewPass, prompt: str
+    store: ConversationStore,
+    review: ReviewPass,
+    prompt: str,
+    *,
+    legacy_prompt: str | None = None,
 ) -> tuple[str, LensResult | None]:
     if not review.reviewer_session_id:
         return "incomplete", None
+    matched_legacy = False
+
+    def accepts_input(message: MessageData) -> bool:
+        nonlocal matched_legacy
+        inputs = [item.get("text") for item in message.content if item.get("type") == "input_text"]
+        if prompt in inputs:
+            return True
+        matched_legacy = legacy_prompt is not None and legacy_prompt in inputs
+        return matched_legacy
+
     state, reply_id, result = read_native_turn(
         store,
         review.reviewer_session_id,
         FENCE,
-        LensResult,
+        _TriageLensResult,
+        legacy=(LEGACY_FENCE, _LegacyLensResult) if legacy_prompt is not None else None,
         updated_at=review.updated_at,
         running=review.dispatch_status == "running",
-        accepts_input=lambda message: any(
-            x.get("type") == "input_text" and x.get("text") == prompt for x in message.content
-        ),
+        accepts_input=accepts_input,
         accepts=lambda x: (
-            (x.review_id, x.base_sha, x.head_sha)
+            matched_legacy != isinstance(x, _TriageLensResult)
+            and (x.review_id, x.base_sha, x.head_sha)
             == (review.id, review.target.base_sha, review.target.head_sha)
         ),
     )
     if result is not None and reply_id:
-        evidence = command_receipts(store, review.reviewer_session_id, reply_id)
+        tool_names = (
+            frozenset({"bash"}) if review.profile.harness == "pi-native" else frozenset({"Bash"})
+        )
+        evidence = command_receipts(
+            store, review.reviewer_session_id, reply_id, tool_names=tool_names
+        )
         proofs = [
             proof.model_copy(update={"status": "unverified"})
             if proof.status in {"verified", "check_failed"}
@@ -115,6 +153,8 @@ def native_result(
             for proof in result.proofs
         ]
         result = result.model_copy(update={"proofs": proofs})
+    if result is not None and not isinstance(result, LensResult):
+        result = LensResult.model_validate(result.model_dump())
     return state, result
 
 
@@ -262,8 +302,13 @@ def freeze(capture: Record, results: dict[str, LensResult], failed: bool) -> Rec
     changed_lines = sum(f["additions"] + f["deletions"] for f in files)
     auto = (
         status == "verified"
+        and all(
+            item.triage is not None and item.triage.verdict == "bot_may_approve"
+            for item in results.values()
+        )
         and not manual
         and bool(walkthrough)
+        and capture.get("draft") is False
         and capture["base_ref"] == "main"
         and not capture["protected_paths"]
         and len(files) <= rules["max_changed_files"]
@@ -294,6 +339,11 @@ def freeze(capture: Record, results: dict[str, LensResult], failed: bool) -> Rec
     return {
         "proofs": proofs,
         "walkthrough": walkthrough,
+        "agent_triage": {
+            lens: result.triage.model_dump()
+            for lens, result in results.items()
+            if result.triage is not None
+        },
         "status": status,
         "lane": lane,
         "route": route,

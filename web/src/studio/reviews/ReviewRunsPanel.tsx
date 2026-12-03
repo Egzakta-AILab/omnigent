@@ -30,6 +30,7 @@ import {
   reviewSettingsLabel,
   uniqueReviewFindings,
   UnverifiedFindings,
+  TriageRecommendation,
 } from "./ReviewResult";
 
 import { ReviewDiff } from "./ReviewDiff";
@@ -389,6 +390,7 @@ export function ReviewRunsPanel({
           {synthesis?.summary && (
             <ReadableMarkdown className="text-sm">{synthesis.summary}</ReadableMarkdown>
           )}
+          {synthesis?.triage && <TriageRecommendation triage={synthesis.triage} />}
           {!!synthesis?.conflicts.length && (
             <ul className="space-y-2 text-sm">
               {synthesis.conflicts.map((conflict) => (
@@ -515,6 +517,7 @@ export function ReviewRunsPanel({
                 {result?.summary && (
                   <ReadableMarkdown className="text-sm">{result.summary}</ReadableMarkdown>
                 )}
+                {result?.triage && <TriageRecommendation triage={result.triage} />}
                 <div className="flex flex-wrap gap-2">
                   {entry.reviewer_session_id && (
                     <Button asChild size="sm" variant="ghost">

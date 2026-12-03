@@ -20,7 +20,11 @@ from fastapi import FastAPI, HTTPException, Request
 from omnigent.db.utils import builtin_agent_id
 from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import HostHelloFrame
-from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
+from omnigent.native.native_coding_agents import (
+    CLAUDE_NATIVE_AGENT_NAME,
+    CODEX_NATIVE_AGENT_NAME,
+    PI_NATIVE_AGENT_NAME,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
@@ -935,8 +939,9 @@ async def test_event_sequence_is_bounded_to_storage_integer(
     assert response.status_code == 422
 
 
+@pytest.mark.parametrize("pi_configured", [False, True])
 async def test_automated_trigger_runs_only_pinned_native_lens(
-    review_harness, review_client, db_uri, monkeypatch
+    review_harness, review_client, db_uri, monkeypatch, pi_configured
 ):
     import asyncio
 
@@ -946,8 +951,15 @@ async def test_automated_trigger_runs_only_pinned_native_lens(
     harness = review_harness
     target = harness.target
     project = harness.project_store.create(uuid.uuid4().hex, "Bot review", ALICE, {})
-    harness.agents.create(
-        builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME), CLAUDE_NATIVE_AGENT_NAME, "native-bundle"
+    native_name = PI_NATIVE_AGENT_NAME if pi_configured else CLAUDE_NATIVE_AGENT_NAME
+    native_harness = "pi-native" if pi_configured else "claude-native"
+    native_agent = harness.agents.create(
+        builtin_agent_id(native_name), native_name, "native-bundle"
+    )
+    pi_settings = (
+        {"harness": "pi-native", "model": "openai/review-model", "reasoning_effort": "high"}
+        if pi_configured
+        else {}
     )
     monkeypatch.setenv("OMNIGENT_STUDIO_REVIEW_BOT_ACCOUNT", ALICE)
     monkeypatch.setenv("OMNIGENT_STUDIO_REVIEW_TOKEN", "trusted-machine")
@@ -959,11 +971,12 @@ async def test_automated_trigger_runs_only_pinned_native_lens(
                 "host_id": target.host_id,
                 "workspace": target.workspace,
                 "repository_path": ".",
+                **pi_settings,
             }
         ),
     )
     host = SimpleNamespace(
-        sandbox_provider="egzakta.coder", configured_harnesses={"claude-native": True}
+        sandbox_provider="egzakta.coder", configured_harnesses={native_harness: True}
     )
     module = "omnigent.server.routes.studio_reviews."
     monkeypatch.setattr(
@@ -998,6 +1011,7 @@ async def test_automated_trigger_runs_only_pinned_native_lens(
         "asked_logins": [],
         "labels": [],
         "head_ref": "topic",
+        "draft": False,
         "services_revision": None,
         "services": {},
         "policy": {
@@ -1023,6 +1037,11 @@ async def test_automated_trigger_runs_only_pinned_native_lens(
     called = []
 
     async def create(_request, owner, review, sid):
+        assert review.profile.agent_id == native_agent.id
+        assert review.profile.harness == native_harness
+        assert review.profile.model == pi_settings.get("model")
+        assert review.profile.reasoning_effort == pi_settings.get("reasoning_effort")
+        assert review.profile.skill is None
         session = harness.conversations.create_conversation(
             conversation_id=sid,
             agent_id=review.profile.agent_id,
@@ -1053,6 +1072,11 @@ async def test_automated_trigger_runs_only_pinned_native_lens(
                 "head_sha": HEAD_SHA,
                 "needs_manual_trial": False,
                 "proofs": [],
+                "triage": {
+                    "verdict": "bot_may_approve",
+                    "reason": "The changed line has enough evidence for this lens.",
+                    "question": None,
+                },
                 "walkthrough": [
                     {
                         "path": "backend/main.py",

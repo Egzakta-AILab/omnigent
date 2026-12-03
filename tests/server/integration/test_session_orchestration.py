@@ -4619,9 +4619,14 @@ async def test_studio_reviewer_uses_private_session_and_original_runner(
             "head_sha": current_head,
             "summary": "Backend reviewer inspected the changed condition.",
             "findings": [finding],
+            "triage": {
+                "verdict": "human_review_required",
+                "reason": "The required behavior for absent input is unclear.",
+                "question": "Should absent input be rejected or interpreted as the default?",
+            },
         }
         save_assistant_message(
-            required["id"], "```studio-review-v1\n" + json.dumps(specialist_envelope) + "\n```"
+            required["id"], "```studio-review-v2\n" + json.dumps(specialist_envelope) + "\n```"
         )
         sends_before_synthesis = send_review.await_count
         requested = await auth_client.post(synthesis_path, json={})
@@ -4645,6 +4650,11 @@ async def test_studio_reviewer_uses_private_session_and_original_runner(
             "input_digest": operation["request_hash"],
             "summary": "The backend reviewer flagged the input condition. No tests were run.",
             "conflicts": [],
+            "triage": {
+                "verdict": "bot_may_approve",
+                "reason": "The evidence looks sufficient.",
+                "question": None,
+            },
             "follow_up": {
                 "review_id": required["id"],
                 "finding_key": None,
@@ -4652,13 +4662,15 @@ async def test_studio_reviewer_uses_private_session_and_original_runner(
             },
         }
         save_assistant_message(
-            planning_id, "```studio-review-synthesis-v2\n" + json.dumps(synthesis) + "\n```"
+            planning_id, "```studio-review-synthesis-v3\n" + json.dumps(synthesis) + "\n```"
         )
         question_echo("A later question", planning_id)
         save_assistant_message(planning_id, "An unrelated later response.")
         observed = (await auth_client.get(f"{plan_path}/report")).json()
         assert observed["synthesis"]["state"] == "ready"
         assert observed["synthesis"]["summary"] == synthesis["summary"]
+        assert observed["synthesis"]["triage"] == specialist_envelope["triage"]
+        assert observed["reviewers"][0]["report"]["triage"] == specialist_envelope["triage"]
         assert len(observed["findings"]) == 1
         assert "finding_key" not in observed["findings"][0]
         assert observed["synthesis"]["follow_up"] == synthesis["follow_up"]

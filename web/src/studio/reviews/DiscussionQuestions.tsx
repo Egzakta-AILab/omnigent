@@ -23,6 +23,7 @@ import {
   getReviewQuestion,
   listFindingReproductions,
   REVIEW_HARNESS_LABELS,
+  isReviewHarness,
   shareReviewAnswer,
   type AskReviewQuestion,
   type DiscussionAnchor,
@@ -278,9 +279,7 @@ function AskForm({
   const onlineHosts = (hosts.data ?? []).filter((host) => host.status === "online");
   const nativeAgents = (agents.data ?? []).flatMap((agent) => {
     const harness = nativeCodingAgentForAgentName(agent.name)?.harness;
-    return agent.builtin && (harness === "codex-native" || harness === "claude-native")
-      ? [{ ...agent, harness }]
-      : [];
+    return agent.builtin && isReviewHarness(harness) ? [{ ...agent, harness }] : [];
   });
   const nativeAgent = nativeAgents.find((agent) => agent.id === selection);
   const reviewerKey = selection.startsWith("reviewer:") ? selection.slice("reviewer:".length) : "";

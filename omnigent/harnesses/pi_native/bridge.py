@@ -379,6 +379,8 @@ def write_extension_files(
     auth_headers: dict[str, str] | None = None,
     tools: list[_JsonObject] | None = None,
     usage_baseline: dict[str, int | float] | None = None,
+    studio_review: bool = False,
+    review_model: str | None = None,
 ) -> tuple[Path, Path]:
     """
     Write the Pi extension and config used by a native Pi terminal.
@@ -398,6 +400,8 @@ def write_extension_files(
         tools (Pi falls back to its own built-in tool surface only).
     :param usage_baseline: Server-recorded own-session cumulative usage,
         excluding child sessions; ``None`` retains local-only restoration.
+    :param studio_review: Whether this terminal is a captured Studio reviewer.
+    :param review_model: Exact model or provider/model the review should use.
     :returns: ``(extension_path, config_path)``.
     """
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -412,6 +416,9 @@ def write_extension_files(
     }
     if usage_baseline is not None:
         payload["usageBaseline"] = usage_baseline
+    if studio_review:
+        payload["studioReview"] = True
+        payload["reviewModel"] = review_model
     # A marker left by a previous Pi process would report this launch ready early.
     (bridge_dir / _INPUT_READY_FILE).unlink(missing_ok=True)
     _atomic_json(config_path(bridge_dir), payload)

@@ -99,7 +99,7 @@ describes request and response fields.
 ## Start and read a native review
 
 The PR panel performs these steps after **Run review**. For a direct API call,
-capture a record with the built-in Codex or Claude Code agent ID and a skill
+capture a record with the built-in Pi, Codex or Claude Code agent ID and a skill
 or profile available on the owned host. Then send:
 
 ```http
@@ -132,7 +132,7 @@ exist before its session is created. A different key cannot repeat an uncertain
 start. The caller can inspect the original session and decide what to do next.
 
 The report comes from the latest eligible assistant reply in that session. A
-ready result contains one `studio-review-v1` JSON block bound to the review ID
+new report contains one `studio-review-v2` JSON block bound to the review ID
 and both captured SHAs. When a Claude Code review selects a skill, it also
 requires the same turn's matching Skill tool launch receipt. Malformed or
 interrupted output stays incomplete and
@@ -142,3 +142,8 @@ line only when the selected PR revision and the loaded patch match the capture.
 Old-side lines use the patch's merge-base coordinates and open in **Changes**.
 The transcript is the durable source for the report. A ready report represents
 an agent assessment and carries no executed check receipt.
+
+The reviewer records an advisory triage decision for the captured revision.
+A human-review recommendation includes a question. Historical reports can
+have no triage decision. Studio displays the recommendation alongside its
+evidence; GitHub approvals require a separate publication step.

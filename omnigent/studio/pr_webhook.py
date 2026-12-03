@@ -15,7 +15,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 import httpx
 import uvicorn
@@ -39,6 +39,7 @@ from omnigent.studio.reviews.discussion import (
 from omnigent.studio.reviews.models import (
     MAX_RUN_REVIEWERS,
     FrozenModel,
+    ReviewHarness,
     ReviewPass,
     ReviewRun,
     Sha,
@@ -85,12 +86,20 @@ class StoredReviewAuth(httpx.Auth):
 
 class ReviewerSettings(FrozenModel):
     agent_id: str
-    harness: Literal["codex-native", "claude-native"]
+    harness: ReviewHarness
     skill: str | None = None
     profile_id: str | None = None
     profile_digest: str | None = None
     model: str | None = None
     reasoning_effort: str | None = None
+
+    @model_validator(mode="after")
+    def require_pinned_pi_profile(self) -> ReviewerSettings:
+        if self.harness == "pi-native" and (
+            self.profile_id is None or self.profile_digest is None or self.skill is not None
+        ):
+            raise ValueError("Pi webhook reviewers require a pinned profile and no skill")
+        return self
 
 
 class WebhookRoute(FrozenModel):
@@ -107,7 +116,7 @@ class WebhookRoute(FrozenModel):
     base_branches: list[Annotated[str, StringConstraints(min_length=1, max_length=255)]] = Field(
         min_length=1, max_length=32
     )
-    review_drafts: bool = False
+    review_drafts: bool = True
     review_forks: bool = False
     prepare_inline_drafts: bool = Field(default=False, strict=True)
     reviewers: list[ReviewerSettings] = Field(min_length=1, max_length=MAX_RUN_REVIEWERS)

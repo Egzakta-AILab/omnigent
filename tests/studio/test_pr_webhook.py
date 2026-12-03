@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from omnigent.studio.pr_webhook import (
     StoredReviewAuth,
@@ -133,6 +134,15 @@ def _run(
                 "skill": settings.skill,
                 "model": settings.model,
                 "reasoning_effort": settings.reasoning_effort,
+                "role": (
+                    {
+                        "id": settings.profile_id,
+                        "label": "Backend",
+                        "digest": settings.profile_digest,
+                    }
+                    if settings.profile_id is not None
+                    else None
+                ),
             },
         }
         for index, settings in enumerate(route.reviewers)
@@ -168,12 +178,14 @@ async def test_only_signed_in_scope_revisions_enter_the_durable_inbox(
             assert await _send(receiver, wrong_base) == 403
             assert await _send(receiver, _event(base_ref="develop")) == 204
             assert await _send(receiver, _event(head_repo=99)) == 204
-            assert await _send(receiver, _event(draft=True)) == 204
             assert await _send(receiver, _event(action="closed")) == 204
             assert inbox.recent() == []
-            assert await _send(receiver, _event()) == 202
-            assert await _send(receiver, _event(action="reopened")) == 202
-            assert await _send(receiver, _event(action="synchronize", head=_NEXT)) == 202
+            assert await _send(receiver, _event(draft=True)) == 202
+            assert await _send(receiver, _event(action="reopened", draft=True)) == 202
+            assert await _send(receiver, _event(action="ready_for_review")) == 202
+            assert (
+                await _send(receiver, _event(action="synchronize", head=_NEXT, draft=True)) == 202
+            )
     reopened = WebhookInbox(database)
     assert len(reopened.recent()) == 2
     first, competing = await asyncio.gather(
@@ -187,10 +199,64 @@ async def test_only_signed_in_scope_revisions_enter_the_durable_inbox(
 
 
 @pytest.mark.asyncio
+async def test_route_can_defer_draft_review_until_ready(
+    tmp_path: Path, route: WebhookRoute
+) -> None:
+    route = WebhookRoute.model_validate({**route.model_dump(), "review_drafts": False})
+    inbox = WebhookInbox(tmp_path / "reviews.db")
+    async with httpx.AsyncClient() as studio:
+        app = create_receiver(WebhookConfig(routes=[route]), inbox, studio, {route.id: _SECRET})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://receiver"
+        ) as receiver:
+            assert await _send(receiver, _event(draft=True)) == 204
+            assert inbox.claim() is None
+            assert await _send(receiver, _event(action="ready_for_review")) == 202
+    assert len(inbox.recent()) == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"profile_id": None},
+        {"profile_digest": None},
+        {"skill": "review"},
+    ],
+)
+def test_pi_webhooks_require_a_pinned_profile(route: WebhookRoute, changes: dict) -> None:
+    reviewer = {
+        "agent_id": route.reviewers[0].agent_id,
+        "harness": "pi-native",
+        "profile_id": "backend",
+        "profile_digest": "a" * 64,
+        **changes,
+    }
+    for assignment in ({"reviewers": [reviewer]}, {"coordinator": reviewer}):
+        with pytest.raises(ValidationError, match="Pi webhook reviewers require a pinned profile"):
+            WebhookRoute.model_validate({**route.model_dump(), **assignment})
+
+
+@pytest.mark.asyncio
 async def test_slow_review_dispatch_leaves_capacity_for_other_deliveries(
     tmp_path: Path, route: WebhookRoute
 ) -> None:
     inbox = WebhookInbox(tmp_path / "reviews.db")
+    model = "omnigent/gpt-6.2-sol"
+    profile_digest = "a" * 64
+    route = WebhookRoute.model_validate(
+        {
+            **route.model_dump(),
+            "reviewers": [
+                {
+                    "agent_id": route.reviewers[0].agent_id,
+                    "harness": "pi-native",
+                    "model": model,
+                    "profile_id": "backend",
+                    "profile_digest": profile_digest,
+                }
+            ],
+        }
+    )
     releases = {number: asyncio.Event() for number in (18, 19, 20)}
     captures: list[int] = []
     starts: list[int] = []
@@ -199,6 +265,9 @@ async def test_slow_review_dispatch_leaves_capacity_for_other_deliveries(
         assert call.method == "POST"
         if "/projects/" in call.url.path:
             member = json.loads(call.content)["reviewers"][0]
+            assert (member["harness"], member["model"]) == ("pi-native", model)
+            assert (member["profile_id"], member["profile_digest"]) == ("backend", profile_digest)
+            assert "skill" not in member
             number = int(member["pr_url"].rsplit("/", 1)[1])
             captures.append(number)
             await releases[number].wait()
@@ -216,7 +285,7 @@ async def test_slow_review_dispatch_leaves_capacity_for_other_deliveries(
             transport=httpx.ASGITransport(app=app), base_url="http://receiver"
         ) as receiver,
     ):
-        assert await _send(receiver, _event(number=18)) == 202
+        assert await _send(receiver, _event(number=18, draft=True)) == 202
         await poll_until_async(lambda: captures == [18], timeout_s=5)
         assert await _send(receiver, _event(number=19)) == 202
         await poll_until_async(lambda: captures == [18, 19], timeout_s=5)

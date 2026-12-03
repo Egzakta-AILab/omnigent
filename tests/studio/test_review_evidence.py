@@ -8,7 +8,12 @@ from omnigent.studio.reviews.discussion import AskReviewQuestion, DiffDiscussion
 from omnigent.studio.reviews.evidence import changed_anchors, displayed_anchors
 from omnigent.studio.reviews.models import ReviewTarget
 from omnigent.studio.reviews.questions import question_prompt
-from omnigent.studio.reviews.report import ReviewFinding, ReviewReport, qualify_citations
+from omnigent.studio.reviews.report import (
+    ReviewFinding,
+    ReviewReport,
+    ReviewTriage,
+    qualify_citations,
+)
 from omnigent.studio.reviews.reproduction import AttachedReproduction
 
 
@@ -69,12 +74,21 @@ def test_rejected_citations_remain_visible_in_the_original_report():
         line=2,
     )
     wrong_side = finding.model_copy(update={"side": "base"})
-    original = ReviewReport(state="ready", findings=[finding, wrong_side])
+    original = ReviewReport(
+        state="ready",
+        findings=[finding, wrong_side],
+        triage=ReviewTriage(
+            verdict="bot_may_approve", reason="Coverage is sufficient.", question=None
+        ),
+    )
     result = qualify_citations(original, frozenset({("src/api.py", "head", 2)}))
     assert result.citation_validation == "checked"
     assert result.findings == [finding]
     assert result.unverified_findings == [wrong_side]
-    assert qualify_citations(original, None).citation_validation == "unavailable"
+    assert result.triage is not None and result.triage.verdict == "human_review_required"
+    unavailable = qualify_citations(original, None)
+    assert unavailable.citation_validation == "unavailable"
+    assert unavailable.triage is not None and unavailable.triage.verdict == "human_review_required"
     assert original.findings == [finding, wrong_side]
 
 

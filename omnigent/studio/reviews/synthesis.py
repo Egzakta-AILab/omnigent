@@ -12,8 +12,10 @@ from omnigent.entities.conversation import MessageData
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.studio.reviews.models import FrozenModel, ReviewOperation, ReviewRun
 from omnigent.studio.reviews.report import (
+    TRIAGE_INSTRUCTIONS,
     ConsolidatedReviewReport,
     ReviewSynthesis,
+    ReviewTriage,
     SpecialistFollowUp,
     SynthesisConflict,
     read_native_turn,
@@ -21,6 +23,7 @@ from omnigent.studio.reviews.report import (
 
 _FENCE = "```studio-review-synthesis-v1"
 _FOLLOW_UP_FENCE = "```studio-review-synthesis-v2"
+_TRIAGE_FENCE = "```studio-review-synthesis-v3"
 _MAX_PROMPT_BYTES = 72 * 1024
 
 
@@ -32,6 +35,7 @@ class _SynthesisEnvelope(FrozenModel):
     ]
     conflicts: list[SynthesisConflict] = Field(max_length=20)
     follow_up: SpecialistFollowUp | None = None
+    triage: ReviewTriage | None = None
 
 
 def synthesis_key(run_id: str) -> str:
@@ -43,7 +47,11 @@ def _input_marker(run_id: str, digest: str) -> str:
 
 
 def synthesis_prompt(
-    run: ReviewRun, report: ConsolidatedReviewReport, *, allow_follow_up: bool = False
+    run: ReviewRun,
+    report: ConsolidatedReviewReport,
+    *,
+    allow_follow_up: bool = False,
+    include_triage: bool = True,
 ) -> tuple[str, str]:
     reports = {entry.review_id: entry.report for entry in report.reviewers}
     evidence: dict[str, object] = {
@@ -66,6 +74,15 @@ def synthesis_prompt(
     }
     if allow_follow_up:
         evidence["follow_up_limit"] = 1
+    if include_triage:
+        evidence["reviewer_triage"] = {
+            member.id: (
+                decision.model_dump(mode="json")
+                if (decision := reports[member.id].triage)
+                else None
+            )
+            for member in run.selected_reviewers()
+        }
     data = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(data.encode()).hexdigest()
     example: dict[str, object] = {
@@ -84,6 +101,18 @@ def synthesis_prompt(
             "object with review_id of a ready specialist, a concrete question (600 characters "
             "maximum), and a supplied finding_key or null. Studio can relay this question after "
             "approval. Use null for follow_up when there is no material gap.\n"
+        )
+    if include_triage:
+        fence = _TRIAGE_FENCE
+        example["triage"] = {
+            "verdict": "human_review_required",
+            "reason": "Explain what the supplied evidence supports and what remains open.",
+            "question": "Ask the specific question a human needs to answer.",
+        }
+        guidance += (
+            f"{TRIAGE_INSTRUCTIONS} Consider all specialist reports, unverified citations, "
+            "coverage gaps, conflicts, and proposed follow-up. An absent specialist verdict or "
+            "a specialist's request for human review requires human review.\n"
         )
     prompt = (
         f"{_input_marker(run.id, digest)}\n\n"
@@ -110,9 +139,16 @@ def read_synthesis(
     report: ConsolidatedReviewReport,
 ) -> ReviewSynthesis:
     assert run.coordinator is not None and run.coordinator.reviewer_session_id is not None
-    for supports_follow_up in (True, False):
+    for supports_follow_up, includes_triage in (
+        (True, True),
+        (False, True),
+        (True, False),
+        (False, False),
+    ):
         try:
-            prompt, digest = synthesis_prompt(run, report, allow_follow_up=supports_follow_up)
+            prompt, digest = synthesis_prompt(
+                run, report, allow_follow_up=supports_follow_up, include_triage=includes_triage
+            )
         except ValueError:
             continue
         if digest == operation.request_hash:
@@ -131,6 +167,8 @@ def read_synthesis(
 
     def accepts(result: _SynthesisEnvelope) -> bool:
         if (result.run_id, result.input_digest) != (run.id, operation.request_hash):
+            return False
+        if includes_triage != (result.triage is not None):
             return False
         seen: set[frozenset[str]] = set()
         for conflict in result.conflicts:
@@ -157,7 +195,7 @@ def read_synthesis(
     state, message_id, result = read_native_turn(
         store,
         run.coordinator.reviewer_session_id,
-        _FOLLOW_UP_FENCE if supports_follow_up else _FENCE,
+        _TRIAGE_FENCE if includes_triage else (_FOLLOW_UP_FENCE if supports_follow_up else _FENCE),
         _SynthesisEnvelope,
         updated_at=operation.updated_at,
         running=operation.state == "running",
@@ -171,4 +209,42 @@ def read_synthesis(
         summary=result.summary if result else None,
         conflicts=result.conflicts if result else [],
         follow_up=result.follow_up if result else None,
+        triage=result.triage if result else None,
+    )
+
+
+def qualify_synthesis(
+    result: ReviewSynthesis, report: ConsolidatedReviewReport
+) -> ReviewSynthesis:
+    """Check the approval recommendation against the specialist evidence available now."""
+    if result.triage is None or result.triage.verdict != "bot_may_approve":
+        return result
+    blocker = next(
+        (
+            entry.report.triage
+            for entry in report.reviewers
+            if entry.report.triage is not None
+            and entry.report.triage.verdict == "human_review_required"
+        ),
+        None,
+    )
+    if blocker is not None:
+        return result.model_copy(update={"triage": blocker})
+    if not report.reviewers or any(entry.report.triage is None for entry in report.reviewers):
+        reason = "At least one specialist verdict is unavailable."
+        question = "Can you assess the changes covered by specialists without a verdict?"
+    elif result.conflicts:
+        reason = "The synthesis contains conflicting specialist findings."
+        question = "Can you resolve the reviewer disagreements listed in the synthesis?"
+    elif result.follow_up:
+        reason = "The coordinator requested more specialist evidence."
+        question = result.follow_up.question
+    else:
+        return result
+    return result.model_copy(
+        update={
+            "triage": ReviewTriage(
+                verdict="human_review_required", reason=reason, question=question
+            )
+        }
     )

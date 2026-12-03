@@ -159,14 +159,14 @@ def test_stale_head_is_rejected_even_when_it_changes_during_capture(stale_at_sta
         assert not fixture.capture_files
 
 
-def test_draft_requires_live_opt_in():
+def test_draft_and_unmapped_paths_receive_a_review():
     fixture = Fixture()
     fixture.draft = True
-    with pytest.raises(HTTPException) as exc:
-        fixture.capture()
-    assert exc.value.status_code == 409 and not fixture.capture_files
-    fixture.labels = [{"name": "studio:review"}]
-    assert fixture.capture()["selected_lenses"] == ["backend", "frontend", "security"]
+    fixture.files = [{"filename": "README.md"}]
+    result = fixture.capture()
+    assert result["draft"] is True
+    assert result["selected_lenses"] == ["general"]
+    assert result["profiles"]["general"]
 
 
 def test_queue_serializes_repositories_and_rejects_late_results(db_uri):
@@ -261,6 +261,11 @@ def test_revision_evidence_routes_by_base_policy(severity, status, manual, lane,
             "base_sha": BASE,
             "head_sha": HEAD,
             "needs_manual_trial": manual,
+            "triage": {
+                "verdict": "bot_may_approve",
+                "reason": "Reviewed the diff",
+                "question": None,
+            },
             "proofs": [
                 {
                     **cite,
@@ -285,5 +290,22 @@ def test_revision_evidence_routes_by_base_policy(severity, status, manual, lane,
     assert result["walkthrough"][0]["services_url"].endswith(f"/{DEPLOYED}/charts/app.yaml#L1")
     assert len(result["shadow"]["raw"]) == 1
     if lane == "auto":
+        judgment = {
+            "verdict": "human_review_required",
+            "reason": "Unclear intent",
+            "question": "Should this return one?",
+        }
+        human = LensResult.model_validate({**envelope.model_dump(), "triage": judgment})
+        mixed = freeze(c, {"backend": envelope, "product": human}, False)
+        assert mixed["lane"] == "human_review"
+        assert mixed["agent_triage"]["product"] == judgment
+        legacy = LensResult.model_validate(envelope.model_dump(exclude={"triage"}))
+        previous = freeze(c, {"backend": legacy}, False)
+        assert previous["status"] == "verified"
+        assert previous["lane"] == "human_review"
+        assert previous["agent_triage"] == {}
+        assert previous["proofs"] == result["proofs"]
+        assert previous["walkthrough"] == result["walkthrough"]
+        assert freeze({**c, "draft": True}, {"backend": envelope}, False)["lane"] != "auto"
         c["component_count"] = None
         assert freeze(c, {"backend": envelope}, False)["lane"] == "human_review"
